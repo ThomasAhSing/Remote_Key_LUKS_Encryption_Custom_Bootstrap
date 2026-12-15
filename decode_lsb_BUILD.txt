@@ -1,0 +1,94 @@
+Building the PNG LSB decoder for early boot
+=========================================
+
+Python and Pillow are no longer used. The POSIX shell wrapper invokes a C
+executable, decode_lsb_native. Build that executable before deploying it.
+Do not compile at boot.
+
+Build on the target Linux device (or use a cross-compiler and libraries matching
+its CPU architecture and ABI). A Windows executable will not work in initramfs.
+
+Build-time dependencies:
+  C99 compiler, libc development files, libpng and zlib development files.
+  For a fully static executable, static archives for libc, libpng, zlib and
+  libm must be installed for that compiler's target.
+
+Recommended static build:
+
+  cc -std=c99 -Os -Wall -Wextra -Wpedantic -static \
+    -o decode_lsb_native decode_lsb.c -lpng -lz -lm
+
+This command must succeed. Do not silently remove -static for early-boot use.
+If headers are in a nonstandard directory, add the appropriate -I option and
+add -L for the target's library directory.
+
+For normal Linux development only, a dynamic build is also possible:
+
+  cc -std=c99 -Os -Wall -Wextra -Wpedantic \
+    -o decode_lsb_native decode_lsb.c -lpng -lz -lm
+
+A dynamic build also requires its ELF loader and all linked shared libraries
+inside initramfs. A static build requires only the decoder executable at runtime.
+The shell wrapper requires /bin/sh; BusyBox ash or Debian dash is sufficient.
+You can also run decode_lsb_native directly without the wrapper.
+
+Usage (keep both files in the same directory):
+
+  sh ./decode_lsb.sh './random_cute_chubby_dog_encoded.png'
+
+Or select an installed decoder by absolute path:
+
+  LSB_DECODER=/lib/cryptsetup/decode_lsb_native \
+    sh ./decode_lsb.sh '/path/to/image.png'
+
+Output is exactly 64 hexadecimal ASCII bytes, with no added newline. These are
+the ASCII characters themselves, not 32 bytes obtained by parsing the hex.
+Diagnostics use stderr. Usage errors exit 2; extraction/dependency errors exit 1.
+Samples are read left to right, top to bottom, in RGB or grayscale order.
+Alpha is skipped by default, matching the supplied encoded image. To decode an
+image whose encoder also used alpha, pass --include-alpha before IMAGE_PATH.
+Bit 0 is used, MSB first within each byte. Palette images expand to RGB (or
+RGBA with --include-alpha and transparency). 16-bit PNGs are rejected. No gamma or color
+correction is applied. This decoder supports PNG input only.
+
+Limits: dimensions at most 16384 x 16384; decoded pixel buffer at most 64 MiB,
+plus libpng working memory and the row table. Interlaced PNGs are supported.
+The entire PNG is validated before any key is emitted, so corrupt/truncated
+files may now fail even if their first pixels contain sufficient key bits.
+
+Deployment:
+  Bundle the target's static decoder, shell wrapper, and image access into your
+  initramfs. If the image is on USB or another filesystem, include the drivers,
+  mount support, and a boot hook to make it accessible before decoding.
+  Never place the only accessible copy inside the LUKS volume it must unlock.
+  Hook installation depends on your distribution's initramfs builder.
+  This source change has not been tested inside an actual initramfs.
+
+Verification on Linux, without printing the key:
+
+  file ./decode_lsb_native
+  readelf -l ./decode_lsb_native
+  readelf -d ./decode_lsb_native
+
+The file must match your target architecture. A standalone static executable
+must have no INTERP program header and no NEEDED shared-library entries.
+
+  if sh ./decode_lsb.sh './random_cute_chubby_dog_encoded.png' > /tmp/lsb-key; then
+    wc -c < /tmp/lsb-key
+  fi
+  rm -f /tmp/lsb-key
+
+Successful extraction reports 64. Repeat in your actual initramfs environment.
+Avoid logging the key or storing it persistently.
+
+Dummy-data checks without adding test scripts:
+  extract_lsb() accepts 512 channel samples and a 64-byte output buffer.
+  To encode dummy ASCII hex, assign each consecutive sample the corresponding
+  character bit, starting at bit 7 and ending at bit 0. The function should
+  reproduce those 64 characters. It returns -1 for fewer than 512 samples and
+  -2 for non-hex output. Compile with -DLSB_NO_MAIN when linking a separate
+  caller to exercise the function without opening any image.
+  LSB_DECODER can point to a dummy executable for checking the shell wrapper's
+  path quoting, stdout forwarding, and propagation of backend exit status.
+
+PNG API reference: https://github.com/libpng/libpng/blob/main/example.c

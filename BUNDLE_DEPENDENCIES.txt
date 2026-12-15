@@ -1,0 +1,170 @@
+Dependencies to bundle: fetch.sh and decode.sh
+============================================
+
+Target: Debian 13, Raspberry Pi ARM64/aarch64, POSIX /bin/sh.
+Controller dependencies, provider contract and boot integration requirements are
+now documented separately in bootstrap_README.txt. The image-module inventory
+below remains applicable; unlock-only deployment does not require image modules.
+This note inventories the current code. It does not install anything, configure
+networking, or establish that authenticated fetching has been integrated/tested
+in initramfs. Keep public/dummy image experiments separate from production
+credential retrieval.
+
+1. Runtime files and executables
+-------------------------------
+
+Both modules:
+  /bin/sh
+    BusyBox ash or Debian dash. If /bin/sh is a symlink, include its target.
+    Include the shell's loader/libraries if dynamically linked.
+
+fetch.sh:
+  fetch.sh
+  .env beside fetch.sh
+    Regular, readable file with Linux permission mode exactly 600; no symlink.
+    Required entries: DROPBOX_APP_KEY, DROPBOX_APP_SECRET, DROPBOX_REFRESH_TOKEN.
+    Supply values securely; no real values belong in this note or source control.
+    The app needs files.content.read and a valid user OAuth refresh token.
+  curl with HTTPS/TLS enabled
+  jq
+  stat, mktemp, mv, rm, rmdir, od, tail, tr
+
+  Required utility options:
+    stat -c '%a'
+    mktemp -d /absolute/path/fetch.XXXXXXXXXX
+    mv SOURCE DESTINATION
+    rm -f FILE...
+    rmdir DIRECTORY
+    od -An -tx1 -N8 FILE (also od -An -tx1 on stdin)
+    tail -c 12 FILE
+    tr -d '[:space:]'
+
+  These utility commands can be provided by one BusyBox executable, with the
+  relevant applets enabled and accessible through PATH. Including BusyBox alone
+  without applet links/wrappers in PATH is insufficient for the current script.
+  curl and jq remain separate executables.
+
+decode.sh:
+  decode.sh
+  decode_lsb_native
+    Compile the existing decode.c for Linux ARM64. Keep the executable beside
+    decode.sh, or set LSB_DECODER to its absolute executable path.
+    A static build needs no separate libpng/zlib/libc files at runtime.
+    A dynamic build needs its ELF loader and all libraries (including transitive
+    dependencies), normally involving libpng, zlib and libc.
+  An accessible PNG path (for example, the successful output of fetch.sh).
+
+The wrappers also use shell builtins such as printf, test/[ ], command, read,
+trap, cd, pwd, exec and unset. These do not require separate executables with
+the selected shells.
+
+2. Shared libraries and data files
+----------------------------------
+For each dynamically linked executable (shell, BusyBox, curl, jq, decoder),
+bundle its ARM64 ELF interpreter and complete transitive shared-library closure.
+Preserve expected library paths and symlink targets.
+
+For curl this normally includes libcurl, its TLS backend, libc, and whatever
+compression, HTTP, resolver or other libraries that particular build links.
+For jq it normally includes libjq, regex support, libc and any further linked
+libraries. Exact library filenames depend on the Debian packages/build selected;
+do not substitute an assumed list or libraries from the x86-64 WSL system.
+
+Also supply:
+  - Trusted CA certificates. For standard Debian curl, normally the bundle at
+    /etc/ssl/certs/ca-certificates.crt. Confirm the selected curl's trust path,
+    or set CURL_CA_BUNDLE explicitly to the bundled certificate file.
+  - /etc/resolv.conf containing reachable DNS servers (not a dangling symlink
+    to a resolver service that is absent in initramfs).
+  - Resolver/NSS configuration and any runtime-loaded resolver/TLS modules the
+    selected libc/curl/TLS build actually uses. ldd does not show dlopen modules.
+    Include /etc/nsswitch.conf and /etc/hosts when required by that setup.
+  - TLS backend configuration/provider files if required by that backend build.
+
+3. Early-boot environment prerequisites
+---------------------------------------
+Neither script establishes networking or mounts filesystems. A separate boot
+module must provide:
+  - Pi network driver modules and required firmware.
+  - Interface activation, an IP address, route/default gateway and working DNS.
+  - DHCP client and lease script, or static-network configuration, with their
+    own dependencies. Wi-Fi additionally requires its authentication/firmware
+    stack; wired Ethernet is a different dependency set.
+  - HTTPS access to api.dropboxapi.com and content.dropboxapi.com, plus usable
+    system time for server-certificate validity checks.
+  - /dev and device nodes needed by the selected libraries, including a usable
+    /dev/null and kernel random-number support.
+  - Writable memory-backed temporary storage, such as tmpfs at /run or /tmp.
+    TMPDIR must be an absolute writable directory. Example: TMPDIR=/run.
+    Allow room for the downloaded image (up to 64 MiB), authentication files,
+    the decoder's pixel buffer (up to 64 MiB), and process/library overhead.
+  - Scripts, configuration, libraries and authentication material accessible
+    before unlocking the encrypted root filesystem, with correct Linux modes.
+
+The current Windows /mnt/c checkout does not honor chmod 600 for .env. Build
+and stage the deployment on a Linux filesystem that supports the required mode.
+See fetch_README.txt for the existing normal-Linux credential setup. Deciding
+how to provision authentication material in early boot remains separate work.
+
+4. Build-time dependencies (do not bundle merely to execute)
+-----------------------------------------------------------
+For decode_lsb_native:
+  C99 compiler, libc development files, libpng and zlib development files.
+  Static archives for libc/libpng/zlib/libm for a fully static build.
+
+Build on the ARM64 target or with a matching cross-toolchain and target libraries:
+
+  cc -std=c99 -Os -Wall -Wextra -Wpedantic -static \
+    -o decode_lsb_native decode.c -lpng -lz -lm
+
+The source is currently named decode.c. Some older decoder instructions refer
+to decode_lsb.c/decode_lsb.sh; those are not the current filenames in this tree.
+Do not compile at boot. Do not deploy the previously built x86-64 WSL decoder
+to the ARM64 Pi.
+
+The shell scripts themselves require no compiler.
+
+5. Dependency inspection and target verification
+------------------------------------------------
+Run on the target Debian ARM64 system, using trusted binaries:
+
+  command -v sh curl jq stat mktemp mv rm rmdir od tail tr
+  curl --version
+  jq --version
+  stat -c '%a' /path/to/.env
+  file /path/to/decode_lsb_native
+  readelf -l /path/to/decode_lsb_native
+  readelf -d /path/to/decode_lsb_native
+
+The decoder must be AArch64. A standalone static decoder has no INTERP program
+header and no NEEDED shared-library entries. Inspect every other binary too.
+For dynamically linked binaries, ldd on the target shows their linked library
+closure; resolve symlinks and remember the runtime-loaded modules noted above.
+
+Check BusyBox's enabled applets and their links, not only its presence:
+
+  busybox --list
+
+file, readelf, ldd and inspection commands are deployment/test tools; they are
+not called by fetch.sh or decode.sh and need not be included for those modules.
+Likewise, cmp/sha256sum are optional verification tools, not runtime dependencies.
+
+After building the actual initramfs, inspect the archive (for initramfs-tools,
+lsinitramfs is useful), then test both modules inside that environment using
+ordinary dummy data. Verify DNS, TLS trust, successful fetching, invalid/revoked
+auth, absent files, bad PNGs, interrupted downloads, cleanup and successful decode.
+An x86-64 WSL check is not ARM64/initramfs acceptance evidence.
+
+6. Not required by these two modules
+------------------------------------
+  Python, Pillow, Bash, pip, a Dropbox SDK, a compiler at boot, or a JSON SDK.
+  wslpath: optional Windows-path convenience in decode.sh; omit it on the Pi
+    and pass ordinary Linux paths.
+  explorer.exe: only used manually to view test images on Windows.
+  .env.example: setup template; not required at runtime.
+  cryptsetup: required by a separate LUKS2 unlock module, not by fetch/decode.
+    Its binary, libraries, device-mapper/kernel support and boot integration
+    need a separate inventory when that module is implemented.
+
+The current fetch.sh exchanges a refresh token once and downloads once, without
+internal retries. It does not implement retry orchestration or boot continuation.
