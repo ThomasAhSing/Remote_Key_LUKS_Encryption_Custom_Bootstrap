@@ -1,3 +1,12 @@
+sudo env BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=2 \
+  sh ./bootstrap.sh unlock \
+    'cute_dog_3.png' "$remote_test_loop" "$remote_test_mapping"
+
+printf 'Controller exit code: %s\n' "$?"
+sudo cryptsetup status "$remote_test_mapping"
+
+
+
 Bootstrap controller: direct authenticated image pipeline
 ========================================================
 
@@ -185,8 +194,8 @@ IP/routes/DNS, system time for TLS, CA/NSS/TLS configuration, entropy and /dev,
 up to 64 MiB download, up to 64 MiB decoder pixels, and other process overhead.
 Provision Dropbox authentication material accessible before unlocking root.
 
-Install build hooks to copy binaries/library closure/configuration and an ordered
-boot hook before root mounting. A nonzero local-top script exit alone is not a
+The new initramfs/ integration provides build hooks and an early boot entry;
+install/configure them using INITRAMFS_VM_SETUP.txt. A nonzero local-top script exit alone is not a
 guarantee boot stops: the hook must explicitly block/fail safely on a nonzero
 controller result and continue only after verified unlock success. Configure the
 kernel root/mapping consistently and avoid conflicting unlock/fallback handlers.
@@ -210,3 +219,8 @@ References
 ----------
 https://manpages.debian.org/trixie/cryptsetup-bin/cryptsetup-open.8.en.html
 https://manpages.debian.org/trixie/initramfs-tools-core/initramfs-tools.7.en.html
+
+Encrypted-root VM integration is now provided in initramfs/. See
+INITRAMFS_VM_SETUP.txt for the new hooks, installation/configuration steps,
+credential-exposure boundary and required cold-boot acceptance tests. The existing
+controller interfaces remain unchanged; no provider adapter has been added.

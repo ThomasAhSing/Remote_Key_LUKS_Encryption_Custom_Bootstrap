@@ -1,0 +1,21 @@
+#!/bin/sh
+# init-premount precedes cryptsetup's local-top stage, including LVM root setups.
+case "${1:-}" in prereqs) exit 0 ;; esac
+[ -f /conf/bootstrap-remote.enabled ] || exit 0
+set +x
+set +v
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+block_boot() {
+    printf 'bootstrap-initramfs: boot entry failed or interrupted; startup blocked.\n' >&2
+    trap '' HUP INT TERM
+    while :; do sleep 30; done
+}
+trap block_boot HUP INT TERM
+if [ -r /lib/bootstrap/bootstrap-boot.sh ]; then
+    sh /lib/bootstrap/bootstrap-boot.sh
+    result=$?
+    [ "$result" -ne 0 ] || exit 0
+fi
+# A failed boot script is normally ignored by initramfs-tools: do not return.
+block_boot

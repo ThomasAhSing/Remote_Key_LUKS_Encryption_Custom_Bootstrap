@@ -2,6 +2,9 @@ Dependencies to bundle: fetch.sh and decode.sh
 ============================================
 
 Target: Debian 13, Raspberry Pi ARM64/aarch64, POSIX /bin/sh.
+Concrete encrypted-root VM bundling/network/boot hooks are now in initramfs/;
+see INITRAMFS_VM_SETUP.txt for installation, additional runtime utilities,
+root-mapping consistency checks and the remaining real-boot verification.
 Controller dependencies and boot integration requirements are documented in
 bootstrap_README.txt. Both controller modes now directly require the image
 modules; unlock mode additionally requires cryptsetup and id. No provider is used.

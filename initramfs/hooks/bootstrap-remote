@@ -1,0 +1,85 @@
+#!/bin/sh
+# Build-time hook, installed in /etc/initramfs-tools/hooks (no .sh suffix).
+case "${1:-}" in prereqs) exit 0 ;; esac
+set -eu
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+config=/etc/bootstrap-remote/bootstrap.conf
+modules=/usr/lib/bootstrap-remote
+[ -f "$config" ] || exit 0
+. "$modules/initramfs-lib.sh"
+br_load_config "$config"
+[ "$BOOTSTRAP_ENABLED" = yes ] || exit 0
+. /usr/share/initramfs-tools/hook-functions
+
+die() { printf 'bootstrap build: %s\n' "$1" >&2; exit 1; }
+copy_config() {
+    if copy_file config "$1"; then return 0; else copy_status=$?; fi
+    # hook-functions uses 1 to mean the file was already bundled.
+    [ "$copy_status" = 1 ] || die 'Could not copy runtime configuration.'
+}
+for tool in curl jq cryptsetup busybox blkid findmnt lsblk awk grep readlink modinfo; do
+    command -v "$tool" >/dev/null 2>&1 || die "Missing build dependency: $tool"
+done
+# Enforce consistency with the encrypted-root installation, rather than inventing
+# a second root mapping or editing crypttab/GRUB behind the user's back.
+awk -v name="$BOOTSTRAP_MAPPING" -v uuid="UUID=$BOOTSTRAP_ROOT_UUID" '
+    $1 == name && $2 == uuid && $3 == "none" {
+        n=split($4,opts,","); ok=1
+        for(i=1;i<=n;i++) if(opts[i] ~ /^(noauto|nofail|keyscript=)/) ok=0
+        if(ok) found=1
+    }
+    END {exit !found}
+' /etc/crypttab || die 'crypttab must match the UUID/mapping, use keyfile none, and have no noauto/nofail/keyscript.'
+root_source=$(findmnt -n -o SOURCE /) || die 'Cannot identify the current root filesystem.'
+lsblk -s -n -o UUID "$root_source" | grep -Fx "$BOOTSTRAP_ROOT_UUID" >/dev/null ||
+    die 'Configured LUKS UUID is not an ancestor of the current root filesystem.'
+device=$(blkid -U "$BOOTSTRAP_ROOT_UUID") || die 'Cannot locate configured LUKS root.'
+cryptsetup isLuks --type luks2 "$device" || die 'Root must use LUKS2.'
+[ -f "$modules/.env" ] && [ ! -L "$modules/.env" ] &&
+    [ "$(stat -c '%u:%a' "$modules/.env")" = 0:600 ] || die 'Installed .env must be root-owned, regular, mode 600.'
+[ -x "$modules/decode_lsb_native" ] || die 'Native decoder is missing.'
+"$modules/decode_lsb_native" --help >/dev/null || die 'Decoder cannot execute on this machine; rebuild it locally.'
+
+# copy_exec includes ELF interpreter, shared libraries and symlink targets.
+for tool in sh curl jq cryptsetup mktemp mkdir rm sleep wc stat mv rmdir od tail tr id blkid chmod; do
+    binary=$(command -v "$tool") || die "Missing runtime utility: $tool"
+    # command -v sh may be a /usr/bin alias. Always provide the shebang path.
+    if [ "$tool" = sh ]; then copy_exec "$binary" /bin/sh; else copy_exec "$binary"; fi
+done
+busybox_binary=$(command -v busybox)
+for applet in udhcpc ip ifconfig route timeout; do
+    "$busybox_binary" --list | grep -Fx "$applet" >/dev/null || die "BusyBox needs applet: $applet (install busybox-static)."
+done
+copy_exec "$busybox_binary" /bin/busybox
+copy_exec "$modules/decode_lsb_native" /lib/bootstrap/decode_lsb_native
+mkdir -p "$DESTDIR/lib/bootstrap" "$DESTDIR/etc/bootstrap-remote" "$DESTDIR/conf"
+for script in bootstrap.sh fetch.sh decode.sh initramfs-lib.sh bootstrap-network.sh bootstrap-dhcp.sh bootstrap-boot.sh; do
+    install -m 755 "$modules/$script" "$DESTDIR/lib/bootstrap/$script"
+done
+install -m 600 "$modules/.env" "$DESTDIR/lib/bootstrap/.env"
+install -m 600 "$config" "$DESTDIR/etc/bootstrap-remote/bootstrap.conf"
+
+# CA and dynamically loaded TLS/NSS files are not all visible to ldd.
+[ -s /etc/ssl/certs/ca-certificates.crt ] || die 'Install ca-certificates and generate the trust bundle.'
+mkdir -p "$DESTDIR/etc/ssl/certs"
+install -m 644 /etc/ssl/certs/ca-certificates.crt "$DESTDIR/etc/ssl/certs/ca-certificates.crt"
+if [ -f /etc/ssl/openssl.cnf ]; then copy_config /etc/ssl/openssl.cnf; fi
+for tls_module in /usr/lib/*-linux-gnu/ossl-modules/*.so; do
+    [ ! -f "$tls_module" ] || copy_exec "$tls_module"
+done
+for nss_lib in /lib/*-linux-gnu/libnss_dns.so.2 /lib/*-linux-gnu/libnss_files.so.2; do
+    [ ! -f "$nss_lib" ] || copy_exec "$nss_lib"
+done
+# Do not copy the normal system's dangling systemd-resolved symlink into initramfs.
+rm -f "$DESTDIR/etc/resolv.conf" "$DESTDIR/etc/nsswitch.conf"
+printf '# Filled by bootstrap DHCP\n' > "$DESTDIR/etc/resolv.conf"
+printf 'hosts: files dns\n' > "$DESTDIR/etc/nsswitch.conf"
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$DESTDIR/etc/hosts"
+for driver in dm_crypt $BOOTSTRAP_NET_MODULES; do
+    modinfo -k "$version" "$driver" >/dev/null 2>&1 || die "Kernel $version is missing driver metadata: $driver"
+    force_load "$driver"
+done
+# Write the activation marker last: disabled builds include no credentials.
+printf 'enabled\n' > "$DESTDIR/conf/bootstrap-remote.enabled"
+printf 'bootstrap build: remote root unlock bundled (includes readable Dropbox credentials in boot image).\n' >&2

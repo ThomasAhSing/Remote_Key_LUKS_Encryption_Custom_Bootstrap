@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.example text eol=lf
+initramfs/hooks/* text eol=lf
+initramfs/scripts/** text eol=lf

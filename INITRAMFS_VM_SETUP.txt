@@ -1,0 +1,279 @@
+Debian 13 encrypted-root VM with remote image unlocking
+======================================================
+
+This integration runs the existing authenticated Dropbox fetch -> decode ->
+cryptsetup controller from initramfs, before mounting the root filesystem.
+It targets Debian 13 initramfs-tools, wired IPv4 DHCP, and an ordinary Debian
+encrypted-root installation (including guided encrypted LVM with ext4 root).
+It does not convert or repartition an existing unencrypted installation.
+
+Prototype security boundary
+---------------------------
+The generated initramfs contains Dropbox app credentials and a refresh token.
+An initramfs on unencrypted /boot is readable offline; mode 600 does not encrypt
+it. This demonstrates remote root unlocking, not secure hardware-bound credential
+release or resistance to an attacker who copies/modifies the boot environment.
+Use a dedicated test Dropbox app/account and test VM. Do not distribute the built
+initramfs, snapshots, debug dumps or credentials. Secure boot and protected device
+authentication remain separate deployment work. A deleted/replaced remote image
+cannot revoke a credential someone already downloaded.
+
+What is provided
+----------------
+initramfs/install.sh
+  Installs files in the running Debian test VM. No formatting, partitioning,
+  crypttab/fstab/GRUB edits, keyslot changes or initramfs rebuilding is automatic.
+  Existing installed settings and credentials are preserved on reinstall.
+initramfs/hooks/bootstrap-remote
+  Build hook. Enabled builds verify root UUID/mapping consistency, then bundle
+  binaries with ELF library closure, configuration, trust data and NIC modules.
+initramfs/scripts/init-premount/bootstrap-remote
+  Early entry, before cryptsetup's local-top and LVM root activation. Never returns
+  to root mounting after a failed/interrupted unlock. Disabled images exit normally.
+initramfs/bootstrap-boot.sh
+  Waits for the configured root UUID, requires RAM-backed /run, invokes bootstrap.sh
+  in unlock mode with unlimited retries and a network hook, then verifies mapping.
+initramfs/bootstrap-network.sh and bootstrap-dhcp.sh
+  Select NIC by MAC/name (or exactly-one-interface auto), run a bounded BusyBox
+  DHCP request, and install validated IPv4 address/gateway/DNS. No shell evaluation
+  of DHCP data. Each retry obtains fresh network configuration; the DHCP client
+  exits after binding and the normal OS takes over networking after root mounts.
+initramfs/initramfs-lib.sh and bootstrap.conf.example
+  Trusted, root-owned configuration and validation. Configuration starts disabled.
+
+bootstrap.sh, fetch.sh, decode.sh and decode.c retain their existing interfaces.
+There is no provider adapter. The separate network hook uses an interface the
+controller already supports, so controller changes were unnecessary.
+
+1. Prepare a NEW encrypted-root VM
+---------------------------------
+Keep your existing development VM. Create another Debian 13 VM with a 32 GiB or
+larger virtual disk, 4 GiB RAM, a wired virtual NIC connected through NAT/DHCP,
+and correct hypervisor RTC time. Use amd64 on an x86-64 host. Do ARM64/Pi later.
+For this new VM, the Debian installer's guided encrypted LVM option is appropriate.
+It creates the unencrypted boot area and an encrypted container for root/LVM.
+Use a known local recovery passphrase during installation and keep that keyslot.
+Boot the installed VM once by entering that recovery passphrase, confirming that
+the standard Debian encrypted-root setup works BEFORE adding remote unlocking.
+Take a powered-off snapshot. Keep the installer/rescue ISO available.
+
+Install tools inside the VM:
+
+  sudo apt update
+  sudo apt install initramfs-tools cryptsetup-initramfs cryptsetup-bin \
+    busybox-static curl ca-certificates jq coreutils util-linux \
+    build-essential libpng-dev zlib1g-dev binutils file
+
+busybox-static replaces the smaller busybox package if needed; the hook requires
+udhcpc, timeout, ip, ifconfig and route applets. lvm2 is also needed when root uses
+LVM (normally installed by the encrypted-LVM installer). Ensure a normal cold boot
+still works after package installation, then take another snapshot.
+
+2. Stage project and test the remote image normally
+--------------------------------------------------
+Copy this project (including the initramfs directory) into ~/bootstrap-test on the
+VM's Linux filesystem. Do not run from a Windows shared folder with .env mode 777.
+Configure a test .env using .env.example, chmod 600 .env, and place your encoded
+test PNG at the configured Dropbox app root. Build the decoder INSIDE this VM:
+
+  cd "$HOME/bootstrap-test"
+  cc -std=c99 -Os -Wall -Wextra -Wpedantic -static \
+    -o decode_lsb_native decode.c -lpng -lz -lm
+
+Complete bootstrap_README.txt's fetch/decode and disposable-disk tests first.
+No actual credentials should be printed or logged. Do not use the example keys
+from chat for a production disk. This guide uses your dedicated test image.
+
+3. Identify the existing encrypted root and network
+-------------------------------------------------
+Inspect, do not guess device names:
+
+  lsblk -o NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS
+  sudo cat /etc/crypttab
+  findmnt -n -o SOURCE /
+  ip -br link
+
+Identify the LUKS2 container underlying ROOT, its LUKS UUID, and the matching name
+in column 1 of crypttab. The source must be UUID=<that UUID>, keyfile column must
+be none, and options must not include noauto/nofail/keyscript. Keep the installer's
+normal root/fstab/GRUB/LVM setup. This implementation unlocks the SAME mapping
+earlier; Debian cryptroot skips an already-open mapping at its later local-top
+stage. Do not create a second name for the same root or disable cryptroot/LVM.
+
+For the VM's actual NIC (replace ens33 with its name):
+
+  cat /sys/class/net/ens33/address
+  readlink -f /sys/class/net/ens33/device/driver/module
+
+The final component of the module path is the driver name (for example e1000,
+e1000e, vmxnet3, virtio_net or hv_netvsc). Prefer selecting by lowercase MAC rather
+than interface name because naming may differ in initramfs. Multiple NICs require
+an explicit MAC or interface; auto intentionally fails if ambiguous.
+
+4. Enroll the image passphrase in the TEST root container
+------------------------------------------------------
+Do not reformat root. Replace /dev/sda3 below with the actual LUKS root container
+identified above, NOT the mapped root filesystem or an unrelated disk:
+
+  root_device=/dev/sda3
+  sudo cryptsetup isLuks --type luks2 "$root_device"
+
+Fetch/decode the test image into a mode-600 tmpfs file, without displaying it:
+
+  keyfile=$(mktemp /dev/shm/bootstrap-key.XXXXXXXXXX)
+  if image=$(sh ./fetch.sh 'cute_dog_3.png'); then
+    sh ./decode.sh "$image" > "$keyfile"
+    decode_status=$?
+    rm -f "$image"
+    rmdir "${image%/*}"
+  else
+    decode_status=1
+  fi
+  printf 'Decode exit: %s\n' "$decode_status"
+  wc -c < "$keyfile"
+
+STOP unless decoding succeeded and the keyfile is exactly 64 bytes and matches
+your expected dummy data from earlier testing. Add it to a NEW keyslot, entering
+the existing local recovery passphrase when prompted:
+
+  sudo cryptsetup luksAddKey "$root_device" "$keyfile"
+  sudo cryptsetup open --type luks2 --test-passphrase \
+    --key-file "$keyfile" "$root_device" bootstrap_validation
+  printf 'Credential verification exit: %s\n' "$?"
+  rm -f "$keyfile"
+
+Verification must exit 0. --test-passphrase does not create a mapping. Keep the
+existing recovery keyslot; do not remove it. Snapshots must include the disk/header
+state if you later need to restore this enrollment.
+
+5. Install and configure the integration (still normally booted)
+--------------------------------------------------------------
+  sudo sh ./initramfs/install.sh
+  sudo install -o root -g root -m 600 .env /usr/lib/bootstrap-remote/.env
+  sudoedit /etc/bootstrap-remote/bootstrap.conf
+
+Fill BOOTSTRAP_ROOT_UUID and BOOTSTRAP_MAPPING from crypttab, the image filename,
+the NIC's lowercase BOOTSTRAP_NET_MAC and BOOTSTRAP_NET_MODULES. Set
+BOOTSTRAP_ENABLED='yes' only after those are correct. Keep retry delay 15 and DHCP
+timeout 20 initially. Configuration is trusted POSIX shell, root-owned mode 600.
+Do not put the LUKS passphrase itself into this file. Dropbox credentials stay
+in the separate installed .env; modifying the project's copy does not update it.
+
+6. Build and inspect initramfs BEFORE rebooting
+---------------------------------------------
+Back up the current initramfs (it does not yet contain Dropbox secrets):
+
+  kernel=$(uname -r)
+  sudo cp -a "/boot/initrd.img-$kernel" "/boot/initrd.img-$kernel.before-remote"
+  sudo update-initramfs -u -k "$kernel"
+
+The build must succeed. The hook rejects root UUID/mapping mismatches, a non-LUKS2
+root, absent dependencies, missing BusyBox applets and incorrectly protected .env.
+Warnings about absent kernel modules/firmware are not safe to ignore: fix them
+before rebooting. The kernel driver must be available for the kernel being built.
+
+Check the archive listing without displaying credentials:
+
+  sudo lsinitramfs "/boot/initrd.img-$kernel" | \
+    grep -E '(bootstrap|curl|jq|cryptsetup|ca-certificates.crt|decode_lsb_native)'
+
+Verify the activation marker conf/bootstrap-remote.enabled, the init-premount
+entry, /lib/bootstrap (may be usr/lib/bootstrap in a merged-usr image), decoder,
+installed .env, configuration, executables and CA bundle are included. Scripts
+under initramfs-tools hook/boot directories have no .sh suffix deliberately:
+initramfs-tools ignores names with dots. Make sure the next GRUB entry boots the
+kernel just rebuilt; do not assume a different installed kernel has been updated.
+No GRUB/root/fstab edits should be needed for this already-working encrypted-root
+installation. Do not rebuild all old recovery images until current testing passes.
+
+7. Controlled boot tests
+-----------------------
+Correct image + connected network: reboot selecting the rebuilt kernel. Expect
+'Waiting for the configured LUKS2 root device', then 'unlock completed successfully'
+and 'Root unlocked; returning to Debian root mounting', followed by normal login.
+It should not ask for the local disk passphrase on this enabled boot path.
+
+Wrong-key image (different valid 64-byte hex text): it should remain before root
+mounting, retrying with delays. Restore the correct remote PNG and it should
+download fresh bytes and continue. Do not format root or change its keyslots.
+Repeat with the VM NIC disconnected, reconnecting while it waits. DHCP is retried.
+Repeat with unavailable Dropbox/test credentials, missing file and corrupt PNG.
+No credentials should appear on the console. If a local passphrase prompt appears
+on the enabled image, stop and investigate hook inclusion/order rather than treating
+it as a successful remote boot. Avoid debug tracing with real credentials.
+
+8. Recovery
+-----------
+Before each boot change, retain the powered-off snapshot and recovery passphrase.
+The boot entry intentionally blocks on configuration/cleanup failures instead of
+dropping to an unattended fallback shell. Interrupting it does not resume boot.
+Reboot through the VM controls into the installer/rescue ISO, unlock root using
+the original recovery passphrase, activate LVM if used, and mount root plus /boot
+and EFI as required. In a correctly prepared chroot, restore the .before-remote
+initramfs to its original filename, or set BOOTSTRAP_ENABLED='no' and regenerate
+the initramfs. Disabled builds include no bootstrap activation marker or secrets
+and use the standard Debian local-passphrase path. Never blindly run luksFormat.
+Deleting old enabled initramfs backups/snapshots is necessary if you no longer
+want copies of their embedded Dropbox credentials retained.
+
+9. Runtime inventory and limits
+-------------------------------
+Existing controller/fetch/decode dependencies are retained. New runtime needs:
+  blkid for UUID resolution; chmod for private runtime directories;
+  BusyBox with ip, udhcpc, ifconfig, route and timeout;
+  appropriate NIC and dm_crypt kernel modules/firmware;
+  root-owned mode-600 configuration; tmpfs /run; /dev, /proc and /sys;
+  usable VM RTC time for TLS. No insecure TLS switch or unauthenticated clock
+  service is added. IPv6-only, Wi-Fi and proxy-dependent networks are not covered.
+
+Build-only needs: initramfs-tools/hook-functions (copy_exec for linked libraries),
+coreutils/install/readlink/grep/awk, findmnt, lsblk, driver/module packaging, and
+the existing native decoder build tools. Runtime NSS is explicitly files+dns;
+the generated image does not depend on systemd-resolved or its /run symlink.
+OpenSSL config/provider modules and optional NSS libraries are bundled too.
+
+The hook uses the target VM's binaries/libraries and kernel modules. Build on an
+ARM64 Debian system later for the Pi; an x86-64 VM binary/initramfs is not portable
+to ARM64. Reserve sufficient RAM for the image, decoder, TLS and LUKS2 PBKDF.
+
+Verification status
+-------------------
+Source changes do not modify the current machine's boot configuration or disks.
+Passed tests on x86-64 Ubuntu WSL using the actual Debian 13 initramfs-tools-core
+0.148.4 hook-functions inside an isolated chroot:
+  - dash and BusyBox ash syntax for all integration scripts;
+  - installer behavior and preservation of edited installed configuration;
+  - disabled builds omit the activation marker and credentials;
+  - mismatched root UUID is rejected by the build hook;
+  - real copy_exec dependency closure produces an executable runtime tree;
+  - NIC selection and DHCP IPv4/DNS handling, including malicious DNS rejection;
+  - complete boot entry -> controller -> actual fetch/decode -> mocked cryptsetup;
+  - wrong-image/correct-image retry recovery with dummy PNGs and credentials;
+  - no credential output and cleanup after successful unlocking;
+  - network outage and bad configuration block startup rather than returning;
+  - a disabled boot entry leaves normal Debian startup alone.
+
+No actual account credentials were loaded. Network calls, block operations,
+kernel-driver metadata and the mount table were simulated. No real LUKS mapping,
+DHCP server, kernel/firmware loading or full VM cold boot was exercised here.
+These tests use a freshly constructed filesystem, not the host boot installation.
+The implementation of the tests is tests/initramfs-checks.sh. On a Linux test
+machine with the development tools above, bash (only for the host ldd helper),
+dpkg-deb, awk/grep/sed/find/sort/timeout/chroot/mknod and root privileges:
+
+  sudo sh ./tests/initramfs-checks.sh
+
+The test may download and unpack BusyBox temporarily if absent, and downloads
+Debian's hook-functions package unless INITRAMFS_HOOK_FUNCTIONS specifies a local
+helper file. Nothing is installed into the host. Tests compile an isolated dummy
+PNG encoder/decoder and use only temporary chroots and mock device nodes; those
+test tools are not production runtime dependencies. SIGKILL is used to end the
+intentional blocked-boot cases, after which the simulated RAM workspace is reset.
+
+Full acceptance requires the cold-boot tests in YOUR encrypted-root VM, then a
+separate ARM64/Pi build and test. A chroot test is not a real boot test.
+
+References
+----------
+https://manpages.debian.org/trixie/initramfs-tools-core/initramfs-tools.7.en.html
+https://cryptsetup-team.pages.debian.net/cryptsetup/README.initramfs.html
