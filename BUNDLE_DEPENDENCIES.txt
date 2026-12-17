@@ -2,9 +2,9 @@ Dependencies to bundle: fetch.sh and decode.sh
 ============================================
 
 Target: Debian 13, Raspberry Pi ARM64/aarch64, POSIX /bin/sh.
-Controller dependencies, provider contract and boot integration requirements are
-now documented separately in bootstrap_README.txt. The image-module inventory
-below remains applicable; unlock-only deployment does not require image modules.
+Controller dependencies and boot integration requirements are documented in
+bootstrap_README.txt. Both controller modes now directly require the image
+modules; unlock mode additionally requires cryptsetup and id. No provider is used.
 This note inventories the current code. It does not install anything, configure
 networking, or establish that authenticated fetching has been integrated/tested
 in initramfs. Keep public/dummy image experiments separate from production
@@ -147,7 +147,8 @@ Check BusyBox's enabled applets and their links, not only its presence:
 
 file, readelf, ldd and inspection commands are deployment/test tools; they are
 not called by fetch.sh or decode.sh and need not be included for those modules.
-Likewise, cmp/sha256sum are optional verification tools, not runtime dependencies.
+cmp is an optional verification tool. sha256sum is required by bootstrap.sh test
+mode, but not by fetch.sh, decode.sh or bootstrap.sh unlock mode.
 
 After building the actual initramfs, inspect the archive (for initramfs-tools,
 lsinitramfs is useful), then test both modules inside that environment using
@@ -162,9 +163,9 @@ An x86-64 WSL check is not ARM64/initramfs acceptance evidence.
     and pass ordinary Linux paths.
   explorer.exe: only used manually to view test images on Windows.
   .env.example: setup template; not required at runtime.
-  cryptsetup: required by a separate LUKS2 unlock module, not by fetch/decode.
-    Its binary, libraries, device-mapper/kernel support and boot integration
-    need a separate inventory when that module is implemented.
+  cryptsetup: not called by fetch/decode themselves; required by bootstrap.sh
+    unlock mode. Include its binary, libraries, device-mapper/kernel support,
+    and boot integration as described in bootstrap_README.txt.
 
 The current fetch.sh exchanges a refresh token once and downloads once, without
 internal retries. It does not implement retry orchestration or boot continuation.

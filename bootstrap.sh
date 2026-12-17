@@ -1,5 +1,5 @@
 #!/bin/sh
-# Controller only: image tests and authenticated unlocking are separate modes.
+# Direct controller: authenticated fetch -> decode -> test validation or LUKS2.
 set +x
 set +v
 set -u
@@ -31,7 +31,7 @@ positive_integer() {
     [ "${#1}" -le 6 ]
 }
 
-image_attempt() {
+fetch_and_decode() {
     if ! image=$(TMPDIR="$attempt_dir" sh "$module_dir/fetch.sh" "$filename" 2>/dev/null); then
         failure='fetch: download/authentication/network failure'
         return 1
@@ -58,6 +58,11 @@ image_attempt() {
     if [ -s "$attempt_dir/nonhex" ]; then
         failure='validation: extracted data is not hexadecimal'; return 1
     fi
+    return 0
+}
+
+image_attempt() {
+    fetch_and_decode || return 1
     digest=$(sha256sum "$attempt_dir/data") || { failure='validation: cannot hash output'; return 1; }
     if [ "${digest%% *}" != "$expected_hash" ]; then
         failure='validation: dummy data hash mismatch'; return 1
@@ -73,17 +78,11 @@ unlock_attempt() {
     if [ ! -b "$device" ] || ! cryptsetup isLuks --type luks2 "$device" >/dev/null 2>&1; then
         failure='cryptsetup: device unavailable or not LUKS2'; return 1
     fi
-    # The provider must perform authenticated retrieval and bound its request
-    # time/output. No public image or decoded test output is used here.
-    if ! "$provider" > "$attempt_dir/credential" 2>/dev/null; then
-        failure='provider: authenticated credential unavailable'; return 1
-    fi
-    byte_count=$(wc -c < "$attempt_dir/credential") || { failure='provider: cannot inspect credential'; return 1; }
-    if [ "$byte_count" -lt 1 ] || [ "$byte_count" -gt 4096 ]; then
-        failure='provider: invalid credential length'; return 1
-    fi
+    # Fetch a fresh authenticated Dropbox image and validate its decoded bytes.
+    # The key is exactly 64 ASCII hex characters, not 32 hex-decoded bytes.
+    fetch_and_decode || return 1
     if ! cryptsetup open --type luks2 --batch-mode --tries 1 \
-        --disable-external-tokens --key-file "$attempt_dir/credential" \
+        --disable-external-tokens --key-file "$attempt_dir/data" \
         "$device" "$mapping" >/dev/null 2>&1; then
         failure='cryptsetup: unlock failed'; return 1
     fi
@@ -97,7 +96,7 @@ main() {
     case "$0" in */*) module_dir=${0%/*}; module_dir=${module_dir:-/} ;; *) module_dir=. ;; esac
     module_dir=$(CDPATH= cd -P "$module_dir" && pwd) || fatal 'Cannot locate modules.'
     if [ "$#" -lt 1 ]; then
-        log 'Usage: sh bootstrap.sh test FILENAME EXPECTED_SHA256 | unlock DEVICE MAPPING AUTH_PROVIDER'
+        log 'Usage: sh bootstrap.sh test FILENAME EXPECTED_SHA256 | unlock FILENAME DEVICE MAPPING'
         exit 2
     fi
     mode=$1; shift
@@ -117,33 +116,33 @@ main() {
         test)
             [ "$#" -eq 2 ] || fatal 'Test mode requires FILENAME and EXPECTED_SHA256.'
             filename=$1
-            case "$filename" in ''|*/*|*\\*|*[[:cntrl:]]*) fatal 'Invalid test filename.' ;; esac
-            case "$filename" in *.[pP][nN][gG]) ;; *) fatal 'Expected a .png filename.' ;; esac
             [ "${#2}" -eq 64 ] || fatal 'Expected a 64-character SHA-256 digest.'
             case "$2" in *[!0-9a-fA-F]*) fatal 'Invalid SHA-256 digest.' ;; esac
-            for utility in curl jq stat mv rmdir od tail tr sha256sum; do require "$utility"; done
+            require tr
+            require sha256sum
             expected_hash=$(printf '%s' "$2" | tr A-F a-f) || fatal 'Cannot normalize expected digest.'
-            [ -r "$module_dir/fetch.sh" ] && [ -r "$module_dir/decode.sh" ] || fatal 'Image modules unavailable.'
-            decoder=${LSB_DECODER:-$module_dir/decode_lsb_native}
-            [ -f "$decoder" ] && [ -x "$decoder" ] || fatal 'Native decoder unavailable.'
-            [ -f "$module_dir/.env" ] && [ ! -L "$module_dir/.env" ] || fatal 'fetch .env unavailable.'
-            env_mode=$(stat -c '%a' "$module_dir/.env") || fatal 'Cannot inspect fetch configuration.'
-            [ "$env_mode" = 600 ] || fatal 'fetch .env requires Linux mode 600.'
             ;;
         unlock)
-            [ "$#" -eq 3 ] || fatal 'Unlock mode requires DEVICE MAPPING AUTH_PROVIDER.'
-            device=$1; mapping=$2; provider=$3
+            [ "$#" -eq 3 ] || fatal 'Unlock mode requires FILENAME DEVICE MAPPING.'
+            filename=$1; device=$2; mapping=$3
             case "$device" in /dev/*) ;; *) fatal 'Device must be an absolute /dev path.' ;; esac
-            case "$mapping" in ''|*[!A-Za-z0-9_+-]*) fatal 'Invalid mapping name.' ;; esac
+            case "$mapping" in ''|-*|*[!A-Za-z0-9_+-]*) fatal 'Invalid mapping name.' ;; esac
             [ "${#mapping}" -le 127 ] || fatal 'Mapping name is too long.'
-            case "$provider" in /*) ;; *) fatal 'Provider must be an absolute executable path.' ;; esac
-            [ -f "$provider" ] && [ -x "$provider" ] || fatal 'Authenticated provider unavailable.'
             require cryptsetup
             require id
             [ "$(id -u)" = 0 ] || fatal 'Unlock mode requires root.'
             ;;
         *) fatal 'Unknown mode; use test or unlock.' ;;
     esac
+    case "$filename" in ''|*/*|*\\*|*[[:cntrl:]]*) fatal 'Invalid image filename.' ;; esac
+    case "$filename" in *.[pP][nN][gG]) ;; *) fatal 'Expected a .png filename.' ;; esac
+    for utility in curl jq stat mv rmdir od tail tr; do require "$utility"; done
+    [ -r "$module_dir/fetch.sh" ] && [ -r "$module_dir/decode.sh" ] || fatal 'Image modules unavailable.'
+    decoder=${LSB_DECODER:-$module_dir/decode_lsb_native}
+    [ -f "$decoder" ] && [ -x "$decoder" ] || fatal 'Native decoder unavailable.'
+    [ -f "$module_dir/.env" ] && [ -r "$module_dir/.env" ] && [ ! -L "$module_dir/.env" ] || fatal 'fetch .env unavailable.'
+    env_mode=$(stat -c '%a' "$module_dir/.env") || fatal 'Cannot inspect fetch configuration.'
+    [ "$env_mode" = 600 ] || fatal 'fetch .env requires Linux mode 600.'
     temp_root=${TMPDIR:-/tmp}
     case "$temp_root" in *[[:cntrl:]]*) fatal 'Invalid TMPDIR.' ;; /*) ;; *) fatal 'TMPDIR must be absolute.' ;; esac
     session_dir=$(mktemp -d "$temp_root/bootstrap.XXXXXXXXXX") || fatal 'Cannot create temporary workspace.'
