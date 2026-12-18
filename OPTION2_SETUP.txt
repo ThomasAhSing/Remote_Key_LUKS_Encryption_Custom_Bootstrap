@@ -1,0 +1,164 @@
+Legacy/manual option 2 guide: physical data partition or disposable test image
+============================================================================
+For the SELECTED persistent virtual-disk deployment (option 3), follow
+VIRTUAL_VOLUME_SETUP.txt instead. It includes complete provisioning, loop-device
+lifecycle, systemd mount/workload ordering and boot recovery. The instructions
+below describe direct use of bootstrap.sh without the new volume manager;
+do not combine those manual loop/mount commands with active managed services.
+
+The OS boots from unencrypted storage. These scripts unlock an EXISTING LUKS2
+data partition; the partition/filesystem must first be provisioned separately.
+They also accept a loop device for a disposable image test. They do not partition
+or format your SSD, mount a filesystem or automatically start services.
+
+Local selector -> authenticated Dropbox -> decode -> LUKS2 unlock
+---------------------------------------------------------------
+Place the modules and a locally built decoder in a private Linux directory.
+Configure .env for your dedicated Dropbox test app, chmod 600 .env, then:
+
+  cp image-name.txt.example image-name.txt
+  chmod 600 image-name.txt
+  # Edit it to your PNG's actual name, with no path or URL.
+  sh ./read-image-name.sh ./image-name.txt
+
+The selector and .env must live OUTSIDE encrypted data storage. For deployment,
+use root-owned files and a private parent, for example /etc/bootstrap-data/.
+The selector is data, not a shell script, and is reread every retry. Only its
+PATH appears in the controller command. Keep the real selector out of Git.
+Deleting it stops future reads from succeeding, not current/unlocked access.
+
+Test normally booted Debian 13 first
+-----------------------------------
+  sudo apt install curl ca-certificates jq busybox cryptsetup-bin util-linux \
+    coreutils e2fsprogs build-essential libpng-dev zlib1g-dev
+  cc -std=c99 -Os -Wall -Wextra -Wpedantic \
+    -o decode_lsb_native decode.c -lpng -lz -lm
+
+Use a test PNG encoding KNOWN 64-character dummy hex text. Test the whole pipeline
+without any disk; the expected digest is of the extracted TEXT, not the PNG:
+
+  expected=$(printf '%s' 'YOUR_KNOWN_64_CHARACTER_DUMMY_HEX_TEXT' | sha256sum)
+  expected=${expected%% *}
+  BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=2 \
+    dash ./bootstrap.sh test ./image-name.txt "$expected"
+
+Repeat with busybox ash. Expected: exit 0, success on stderr, no stdout/key and
+no leftover temporary files. With a wrong expected hash, it should exhaust retries.
+
+Selector failures and recovery
+------------------------------
+Use a private scratch directory to avoid overwriting your deployed selector.
+Check the helper rejects empty/missing files, two lines, a URL, ../x.png, a directory,
+symlink, NUL/control bytes, a non-PNG name and files over 1024 bytes. LF, CRLF and
+one line without a trailing newline should succeed. Do not source the selector.
+
+To test deletion/recovery safely, temporarily move the TEST selector aside:
+
+  mv image-name.txt image-name.saved
+  BOOTSTRAP_MAX_ATTEMPTS=10 BOOTSTRAP_RETRY_DELAY=3 \
+    sh ./bootstrap.sh test ./image-name.txt "$expected"
+
+In another terminal, restore it with mv image-name.saved image-name.txt. The
+controller must retry from reading the file, then succeed. With finite attempts
+and no restoration it exits 1. It must not call Dropbox using an old cached name.
+To test a changed name, point it at a second dummy PNG with the same expected
+text while retries run. Editing while fetching only changes the NEXT attempt.
+Use atomic replacement (mktemp, printf, chmod, mv), not in-place editing for a
+deployed selector. Root can still read mode-000 files; do not use chmod 000 as
+an unreadability test when the controller runs as root.
+
+Disposable LUKS2 disk-image test
+--------------------------------
+Keep one terminal open and stop on each unexpected error. Use a NEW file only.
+Do not substitute a real root/OS partition or existing SSD for this test file.
+
+  scratch=$(mktemp -d "$HOME/option2-test.XXXXXXXXXX")
+  chmod 700 "$scratch"
+  (umask 077; printf '%s' 'YOUR_KNOWN_64_CHARACTER_DUMMY_HEX_TEXT' > "$scratch/key")
+  wc -c < "$scratch/key"
+
+Confirm exactly 64, then initialize the NEW file and attach it:
+
+  truncate -s 128M "$scratch/disk.img"
+  sudo cryptsetup luksFormat --type luks2 --batch-mode \
+    --key-file "$scratch/key" "$scratch/disk.img"
+  loop=$(sudo losetup --find --show "$scratch/disk.img")
+  sudo env BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=2 \
+    sh ./bootstrap.sh unlock ./image-name.txt "$loop" option2_dummy
+  printf 'Controller exit: %s\n' "$?"
+  sudo cryptsetup status option2_dummy
+
+Expected exit 0, active mapping, no key in logs. For THIS NEW DISPOSABLE mapping
+only, create its first filesystem and mount it to demonstrate protected storage:
+
+  sudo mkfs.ext4 /dev/mapper/option2_dummy
+  mkdir "$scratch/mount"
+  sudo mount /dev/mapper/option2_dummy "$scratch/mount"
+  printf 'non-sensitive test content\n' | sudo tee "$scratch/mount/example.txt" >/dev/null
+  sudo umount "$scratch/mount"
+  sudo cryptsetup close option2_dummy
+
+Reopen via the controller, mount and read the test file to confirm persistence.
+Do not repeat mkfs.ext4; it would erase the existing filesystem.
+For rejection, change the TEST selector to another PNG containing a different
+valid hex key and rerun unlock after closing the mapping. Expect exit 1/inactive.
+Restore the original selector during delayed retries and expect successful recovery.
+Also test a missing selector, unavailable Dropbox/file, corrupt PNG and unavailable
+network; no failure before valid decoding should reach cryptsetup open.
+
+Once unmounted and closed, detach only this test loop and clean up:
+
+  sudo losetup -d "$loop"
+  rmdir "$scratch/mount"
+  rm -f "$scratch/key" "$scratch/disk.img"
+  rmdir "$scratch"
+
+Real data partition usage (already provisioned)
+----------------------------------------------
+Identify the actual DATA volume using lsblk/cryptsetup and its LUKS UUID; never
+guess /dev/sdX names. Unlike option 1, do not change the OS root, bootloader,
+initramfs or root filesystem entries. Example using placeholders you must fill:
+
+  sudo sh /path/to/bootstrap.sh unlock /etc/bootstrap-data/image-name.txt \
+    /dev/disk/by-uuid/YOUR_DATA_LUKS_UUID protected_data
+
+Only after exit 0, mount its EXISTING filesystem on your chosen data mountpoint.
+Do not run luksFormat or mkfs on existing data. Stop dependent applications and
+unmount before closing the mapping. Treat an existing mapping as a separate state;
+the controller deliberately refuses to reuse it rather than claiming fresh auth.
+
+For automatic startup later, use normal system services and mount dependencies,
+not initramfs. Ensure applications wait for the successful unlock/mount, and cannot
+write plaintext sensitive files into the mountpoint while it is unmounted. The
+OS/network/administration should remain usable while protected-data retrieval
+retries. A service/timer/mount/application policy is not installed by this change.
+
+If option 1 hooks were already installed in a VM
+-----------------------------------------------
+Repository deletion does not uninstall files in that VM. Before enabling normal
+option 2 startup, disable BOOTSTRAP_ENABLED in the old installed configuration
+and rebuild its affected initramfs according to the previous VM's recovery plan.
+An already encrypted-root installation remains encrypted; removing hooks cannot
+convert its root to plaintext. Keep recovery access, or use a new normal-OS VM
+with a separate test data volume. No automatic migration/unencryption is performed.
+
+Security and acceptance
+-----------------------
+Deleting the selector is not credential revocation, secure erasure, hidden data
+authentication or volume relocking. Names may remain in examples/history/backups
+and the chosen name reaches fetch/curl while in use. .env on unencrypted OS storage
+is also offline-readable. Protect sensitive logs/temp/cache/swap appropriately.
+The volume remains open after success until explicitly unmounted/closed.
+Full acceptance needs real Dropbox/LUKS tests in Debian 13, then target ARM64/Pi
+testing. The automated checks use dummy credentials, generated PNGs and mocked
+transport/cryptsetup only; they never read your real .env or open real disks.
+
+To repeat those automated checks on a normally booted Linux test machine:
+
+  sudo sh ./tests/bootstrap-checks.sh
+
+They require root for temporary mock block-node metadata, a C compiler/libpng/
+zlib development files and static archives for the test decoder, curl/jq,
+coreutils, and BusyBox. If BusyBox is absent the test downloads/unpacks it
+temporarily with apt/dpkg-deb; it does not install any package. These are test
+dependencies, not additional deployed runtime requirements.

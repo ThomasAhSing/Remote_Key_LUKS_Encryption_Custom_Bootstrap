@@ -1,10 +1,16 @@
 Authenticated Dropbox PNG download by filename
 =============================================
 
-Scope: standalone download on a normally running Linux machine. This component
-does not decode images, unlock disks, install boot hooks, poll, or integrate
-unattended credential renewal into a pre-boot system. decode.c/decode.sh are
-unchanged. No Python, Pillow or Bash is used.
+For the option 2 controller, put the desired basename in a LOCAL selector text
+file and pass that file's path to bootstrap.sh. read-image-name.sh validates it
+on every attempt; fetch.sh itself still accepts a filename for standalone use.
+See bootstrap_README.txt and OPTION2_SETUP.txt. This is normal-Linux data-volume
+unlocking; no initramfs or encrypted-root integration is required.
+
+Scope: standalone download on a normally running Linux machine. The controller
+coordinates selector reading, decoding, retries and unlocking around this module.
+The downloader performs one token exchange and one image download per invocation.
+No Python, Pillow or Bash is used.
 
 Configuration
 -------------
@@ -159,10 +165,16 @@ Other tests, using only dummy app credentials where appropriate:
 Capture stdout/stderr separately when checking that failures expose no credentials.
 Live acceptance requires your own manually provisioned app and test image. A
 mocked success is not verification of a real app's scope, token or file placement.
-No Debian ARM64/initramfs deployment is performed by this standalone change.
+Real Debian ARM64/Pi acceptance still requires target-system testing.
 
 Official references
 -------------------
+For the full persistent encrypted virtual-disk deployment, see
+VIRTUAL_VOLUME_SETUP.txt and BUNDLE_DEPENDENCIES.txt. The new volume manager
+calls bootstrap.sh, which rereads a local image-name selector each attempt;
+fetch.sh itself still takes a basename and performs one authenticated download.
+No initramfs installation is used in this selected layout.
+
 https://developers.dropbox.com/oauth-guide
 https://www.dropbox.com/developers/documentation/http/documentation#files-download
 https://docs.dropboxapi.com/dropbox-api/api-reference/user-endpoints/files/download

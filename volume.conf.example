@@ -1,0 +1,15 @@
+# Trusted root-owned shell config, installed as /etc/protected-volume/volume.conf.
+# Absolute paths without spaces, symlinks or .. components. Keep config/selector
+# OUTSIDE the mounted encrypted filesystem. Use a local ext4 host filesystem.
+IMAGE_FILE='/var/lib/protected-volume/data.luks'
+IMAGE_SIZE_MIB='1024'
+MOUNTPOINT='/srv/protected'
+MAPPING='protected_data'
+SELECTOR_FILE='/etc/protected-volume/image-name.txt'
+RUNTIME_DIR='/run/protected-volume'
+# Numeric owner of the filesystem root, applied ONCE during provisioning.
+# Choose the UID/GID of a dedicated non-root workload user before setup.
+DATA_UID='0'
+DATA_GID='0'
+UNLOCK_RETRY_DELAY='15'
+UNLOCK_MAX_ATTEMPTS='0'

@@ -1,0 +1,317 @@
+Persistent encrypted virtual disk: Debian 13 VM and Raspberry Pi
+===============================================================
+This is the primary deployment guide for the selected file-backed layout
+(option 3). Debian's OS stays unencrypted. One persistent, preallocated LUKS2
+file on local ext4 storage holds the protected ext4 filesystem. The scripts,
+Dropbox credentials and local image-name selector stay outside that filesystem.
+No root-filesystem encryption or initramfs integration is used.
+
+Use these SAME installed scripts and systemd units in the VM and on the Pi.
+Compile the decoder for each machine's architecture. Start with dummy data in
+the VM; live Dropbox, actual reboot and ARM64 acceptance need the target machine.
+This implementation manages one volume/workload group per installation.
+
+Flow and responsibilities
+-------------------------
+One time, explicitly as administrator:
+  install -> configure -> setup-volume.sh --create -> install services -> enable
+
+Every normal startup:
+  Debian boots normally
+  protected-volume.timer -> protected-volume.target
+    protected-volume.service -> volume.sh open
+      attach existing data.luks to a loop device
+      bootstrap.sh unlock -> read-image-name.sh -> fetch.sh -> decode.sh
+      cryptsetup opens the existing LUKS2 container
+    native systemd mount unit mounts the verified ext4 filesystem
+    gated application services start after the mount and a second identity check
+
+Stop the target to stop applications, unmount, close LUKS and detach the loop.
+The backing file persists across shutdowns; the loop number may change.
+Provisioning never runs automatically at boot and never overwrites an existing
+file. cryptsetup alone creates/manages LUKS metadata and the volume encryption key.
+The extracted key is a 64-byte ASCII passphrase, not a raw volume key and not
+32 binary bytes. No newline is appended. No provider adapter is required.
+
+Administrator interfaces (optional CONFIG defaults to installed volume.conf):
+  setup-volume.sh --create [CONFIG]   Explicit, one-time NEW volume creation
+  volume.sh start [CONFIG]           Attach, unlock, verify and mount manually
+  volume.sh open [CONFIG]            Attach/unlock only; used by systemd
+  volume.sh stop [CONFIG]            Verify, unmount, close and detach
+  volume.sh verify [CONFIG]          Succeed only for the correct mounted volume
+  volume.sh status [CONFIG]          Print mounted/unlocked/attached/closed
+
+Lifecycle success exits 0, invalid configuration/unsafe state/local failure
+exits 2, busy global lock exits 75; unlock retry exhaustion exits 1. status
+exits 0 only for mounted, 1 for a normal non-mounted state, 2 for inconsistent
+state. verify exits 1 if not ready. Signals use 129/130/143. Diagnostics go to
+stderr; status is the only lifecycle command with normal stdout output.
+install-volume.sh install|services|gate SERVICE is run from the project copy.
+
+1. Prepare the Debian 13 VM
+---------------------------
+Use a normally booted Debian 13 installation with an UNENCRYPTED ext4 OS/root
+filesystem, networking and sufficient free disk/RAM. A desktop is optional.
+Do not select guided encrypted LVM for this layout. Work inside the VM's Linux
+filesystem; do not deploy .env on a Windows shared folder with mode 777.
+
+Copy this project into the VM. From its directory:
+
+  sudo apt update
+  sudo apt install curl ca-certificates jq cryptsetup-bin coreutils util-linux \
+    mount e2fsprogs systemd busybox build-essential libpng-dev zlib1g-dev
+  cc -std=c99 -Os -Wall -Wextra -Wpedantic \
+    -o decode_lsb_native decode.c -lpng -lz -lm
+  sudo sh ./install-volume.sh install
+
+The installer copies modules into /usr/local/lib/protected-volume, creates
+root-only configuration templates and preserves existing configuration/.env.
+It does NOT format storage, start services or copy the project's real .env.
+
+2. Configure the real remote retrieval and volume
+------------------------------------------------
+Create a dedicated non-root application user BEFORE provisioning, for example:
+
+  sudo useradd --system --user-group --home-dir /srv/protected \
+    --no-create-home --shell /usr/sbin/nologin protectedapp
+  id -u protectedapp
+  id -g protectedapp
+
+Edit the installed files:
+
+  sudo nano /etc/protected-volume/volume.conf
+  sudo nano /usr/local/lib/protected-volume/.env
+  sudo nano /etc/protected-volume/image-name.txt
+
+In volume.conf, choose the image size and set DATA_UID/DATA_GID to the numeric
+IDs above. Defaults: /var/lib/protected-volume/data.luks, 1024 MiB,
+/srv/protected, mapper protected_data, runtime /run/protected-volume.
+Use canonical absolute paths without spaces, symlinks or '..'. Keep these files
+outside the mountpoint. The image parent may be created by provisioning;
+the mountpoint parent must already exist and be root-owned.
+
+In .env, populate DROPBOX_APP_KEY, DROPBOX_APP_SECRET, DROPBOX_REFRESH_TOKEN.
+Use a dedicated authorized app/account and files.content.read permission;
+configure offline access as described in fetch_README.txt. The downloader
+refreshes its access token on every attempt; no access-token renewal daemon.
+The selector contains just the Dropbox basename, e.g. cute_dog_3.png.
+Upload a PNG encoding KNOWN 64-character dummy hex text for the VM test.
+Provisioning uses whatever passphrase that PNG currently encodes. Preserve
+an authorized recovery copy in your secret store before relying on real data.
+
+  sudo chmod 600 /etc/protected-volume/volume.conf \
+    /etc/protected-volume/image-name.txt /usr/local/lib/protected-volume/.env
+
+Defaults retry indefinitely every 15 seconds. For short manual failure tests,
+set UNLOCK_MAX_ATTEMPTS='2'; restore '0' for automatic outage recovery.
+DATA_UID/GID are applied ONCE during provisioning, not on every startup.
+
+Optional: confirm the extracted DUMMY text before any volume is created:
+
+  expected=$(printf '%s' 'YOUR_KNOWN_64_CHARACTER_DUMMY_HEX_TEXT' | sha256sum)
+  expected=${expected%% *}
+  sudo env TMPDIR=/run BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=2 \
+    sh /usr/local/lib/protected-volume/bootstrap.sh test \
+    /etc/protected-volume/image-name.txt "$expected"
+
+This prints only diagnostics and checks the TEXT hash, not the PNG hash. Do not
+put a production passphrase into your command history or command arguments.
+
+3. Create the new volume, then exercise its full lifecycle
+--------------------------------------------------------
+Only this explicit command creates/formats NEW storage:
+
+  sudo sh /usr/local/lib/protected-volume/setup-volume.sh --create
+
+It retrieves/validates a key into a private tmpfs file before allocating storage,
+preallocates the backing file, creates LUKS2 and ext4, sets filesystem ownership,
+closes/detaches it and atomically records LUKS/filesystem UUIDs in
+/etc/protected-volume/volume.identity. It does not repartition your OS disk.
+It refuses ANY existing image/identity. An interrupted/failed creation may leave
+a partial NEW image for administrator inspection; it is never silently reformatted
+or deleted. Do not remove an image containing data to make this command succeed.
+
+  sudo sh /usr/local/lib/protected-volume/volume.sh start
+  sudo sh /usr/local/lib/protected-volume/volume.sh status
+  findmnt /srv/protected
+  sudo -u protectedapp sh -c 'printf "VM persistence check\n" > /srv/protected/check.txt'
+  sudo sh /usr/local/lib/protected-volume/volume.sh stop
+  sudo cryptsetup status protected_data
+  sudo sh /usr/local/lib/protected-volume/volume.sh start
+  sudo -u protectedapp cat /srv/protected/check.txt
+  sudo sh /usr/local/lib/protected-volume/volume.sh stop
+
+Expected: status 'mounted' exits 0 when ready; cryptsetup reports inactive after
+stop; data reappears on reopen. No actual passphrase is printed. Repeated start
+verifies/adopts an already-open correct volume without retrieving another key.
+A busy mount refuses stop; stop processes holding files/current directories first.
+Never force unmount to make a test pass. Underlying unmounted directory is mode
+000 so an unprivileged application cannot write plaintext there accidentally.
+
+4. Install the real boot integration
+-----------------------------------
+From the project directory, while timer/target are stopped:
+
+  sudo sh ./install-volume.sh services
+
+The native mount unit's name is derived from MOUNTPOINT (srv-protected.mount for
+the default). The image itself is not managed by fstab or crypttab; do not add
+competing automatic handlers. The generated mapper-device drop-in removes the
+normal device-job timeout so an outage longer than 90 seconds can recover.
+
+Gate your application's existing non-root systemd service:
+
+  sudo systemctl disable --now YOUR_APPLICATION.service
+  sudo sh ./install-volume.sh gate YOUR_APPLICATION.service
+
+The gate requires an explicit non-root User=. It adds ordering/dependencies,
+BindsTo the mount, PartOf the target, and a privileged ExecStartPre identity
+check. The workload itself stays non-root. Application code/data can be stored
+inside /srv/protected and referenced by the application's ExecStart. Never start
+it through an additional cron/boot/login path that bypasses this service.
+
+For a VM without your real application yet, install this complete demonstration
+unit. Replace it with your actual application service on the device; storage,
+retrieval and startup scripts do not change:
+
+sudo tee /etc/systemd/system/protected-demo.service >/dev/null <<'EOF'
+[Unit]
+Description=Protected volume VM workload
+[Service]
+Type=simple
+User=protectedapp
+Group=protectedapp
+WorkingDirectory=/srv/protected
+ExecStart=/bin/sh -c 'while :; do date -u >> /srv/protected/heartbeat.txt; sleep 10; done'
+UMask=0077
+EOF
+  sudo systemctl daemon-reload
+  sudo sh ./install-volume.sh gate protected-demo.service
+
+Start and inspect the full service graph:
+
+  sudo systemctl start protected-volume.target
+  sudo systemctl status protected-volume.service srv-protected.mount protected-demo.service
+  sudo -u protectedapp tail /srv/protected/heartbeat.txt
+  sudo systemctl stop protected-volume.target
+  sudo cryptsetup status protected_data
+
+Use the target to stop/start all components. Do not mix manual volume.sh
+start/stop commands with active systemd units. Stop the timer as well when
+doing maintenance:
+
+  sudo systemctl stop protected-volume.timer protected-volume.target
+
+5. Reboot with exactly the same production flow
+----------------------------------------------
+Set UNLOCK_MAX_ATTEMPTS='0' in volume.conf, then:
+
+  sudo systemctl enable --now protected-volume.timer
+  sudo reboot
+
+The timer queues the target after boot without making normal OS boot wait for
+the remote service. The unlock service waits/retries indefinitely; the mount
+and protected workload wait for it. Networking/DNS/TLS come from normal Debian
+services. Inspect after login:
+
+  systemctl is-system-running
+  sudo systemctl status protected-volume.timer protected-volume.target
+  sudo journalctl -b -u protected-volume.service --no-pager
+  sudo sh /usr/local/lib/protected-volume/volume.sh status
+  sudo cryptsetup status protected_data
+  sudo -u protectedapp tail /srv/protected/heartbeat.txt
+
+Normal boot may be degraded for unrelated services; inspect errors rather than
+treating that one command as proof of success. An SSH/console login remains
+available while Dropbox is unavailable. Verified protected data is required
+only for the dependent workload, not Debian's OS startup.
+
+6. Acceptance: real Dropbox, real LUKS, outage and recovery
+--------------------------------------------------------
+Run each case with dummy data; close the target before changing the image/key.
+Keep console access. Do not disconnect the only network carrying your SSH session.
+
+* Correct remote image: start target; mount, cryptsetup and workload active;
+  persistence file survives stop/start and reboot.
+* Wrong embedded dummy passphrase, same image name: stop timer+target, manually
+  replace Dropbox PNG, start target with systemctl start --no-block. No mount or
+  workload; journal reports cryptsetup failure. Restore correct PNG; it must
+  recover automatically with no restart and no cached key. Wait over 90 seconds
+  during this test to exercise the generated device-job timeout override.
+* Missing selector: stop timer+target, rename installed image-name.txt to
+  image-name.saved, start target --no-block. It retries without contacting
+  Dropbox. Restore the file; it must retrieve and unlock automatically.
+* Changed filename: atomically replace the selector with a second dummy PNG
+  basename while waiting; the next attempt must use the new name. Do not edit
+  in place during a running read. See bootstrap_README.txt for atomic update.
+* Dropbox unavailable, missing/deleted file, corrupt/non-PNG download, revoked
+  test credentials, or temporary network/DNS failure: start target --no-block;
+  verify no mounted filesystem/application. Restore the authorized service,
+  file, credentials or VM networking; automatic retries should recover.
+  Invalid/revoked credentials require authorized operator repair, not bypass.
+* Stop while waiting: systemctl stop protected-volume.target. No mapping/mount
+  remains from that attempt; no credential files remain in the private runtime
+  workspace. Graceful stop may wait for bounded HTTPS requests (300s stop limit).
+* Busy volume: a manual shell with cwd inside the mounted volume prevents a
+  clean stop. Resources are retained and the command fails. Exit the shell,
+  inspect state, then retry stop. Do not delete the backing file or force detach.
+* Workload guard: with target stopped, a manual systemctl start of the gated
+  service must still pull in retrieval/mount; it must never write through an
+  unmounted plaintext directory. A manual non-root plaintext write must fail.
+
+If systemd exhausts a start limit after repeated MANUAL failed starts, correct
+the fault, run systemctl reset-failed, then start the target. Ordinary network
+outages are handled inside one running bootstrap invocation, without restarting
+the service or repeatedly downloading stale files.
+
+7. Automated independent checks (dummy credentials only)
+-------------------------------------------------------
+From the project directory, with build dependencies installed:
+
+  sudo sh ./tests/bootstrap-checks.sh
+  sudo sh ./tests/volume-checks.sh
+  sudo env PV_TEST_SHELL=ash sh ./tests/volume-checks.sh
+  sudo sh ./tests/volume-checks.sh --real
+
+Default volume tests mock kernel storage while exercising actual modules and
+generated PNGs. --real creates one NEW disposable 128 MiB LUKS2 image under
+/var/tmp, uses actual loop/cryptsetup/ext4/mount operations, and deletes its own
+test storage after safe cleanup. Both modes mock Dropbox transport; neither
+reads your real .env/selector, modifies Dropbox or tests real remote access.
+The suite does not install/enable units; it validates their syntax. Real service
+startup, reboot and Dropbox acceptance are covered by steps 4-6 above.
+If BusyBox is not installed, the automated suites can download/unpack a
+test-only BusyBox Debian package into their private temporary workspace.
+Do not run these global-lock tests while the deployed service is retrying.
+
+These scripts use POSIX shell and are checked with dash and BusyBox ash. The
+lifecycle utilities are Debian util-linux/coreutils, not replacements for all
+utilities in a minimal BusyBox-only system. ARM64 acceptance requires rebuilding
+and repeating on the Pi; no x86 VM result proves ARM64 or hardware readiness.
+
+Maintenance and limits
+----------------------
+Stop timer+target before updates. The installer preserves existing secrets and
+configuration. Rerun 'services' after unit-related changes; regate workload units
+if the mountpoint changes. Configured size/UUIDs are checked on every operation;
+resizing, migration and key rotation are not implemented. Do not edit identity
+metadata to bypass a mismatch. Keep verified offline backups of the CLOSED
+image and its identity/config; store credentials/recovery passphrase separately.
+
+The selector is indirection, not an access-control boundary. Deleting/changing
+it or a remote image cannot invalidate a copied passphrase, cancel an in-flight
+attempt, or relock an open volume. Stopping target is explicit. Dropbox secrets
+and the unencrypted OS remain offline-readable to an attacker with the disk;
+mode 600 is Linux access control. There is no verified boot or tamper detection.
+An already-open correct volume is reused without another remote authorization.
+
+Only files kept on the protected filesystem are encrypted. Application logs,
+cache, temporary files, swap and backups need their own placement/policy.
+tmpfs can be swapped; disable swap or use encrypted swap if memory-resident
+credential handling is part of the required threat model. Maintain correct
+system time, CA certificates, DNS and normal network connectivity for HTTPS.
+See BUNDLE_DEPENDENCIES.txt for all executable/library/configuration requirements.
+
+Systemd design references (consult Debian's installed man pages for its version):
+https://www.freedesktop.org/software/systemd/man/latest/systemd.mount.html
+https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html
