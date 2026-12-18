@@ -1,226 +1,186 @@
+Existing VM shortcut (updated to read the image name from a local file):
+
 sudo env BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=2 \
   sh ./bootstrap.sh unlock \
-    'cute_dog_3.png' "$remote_test_loop" "$remote_test_mapping"
+    ./image-name.txt "$remote_test_loop" "$remote_test_mapping"
 
 printf 'Controller exit code: %s\n' "$?"
 sudo cryptsetup status "$remote_test_mapping"
 
+Persistent virtual-disk deployment (selected layout)
+===================================================
+Follow VIRTUAL_VOLUME_SETUP.txt for the full VM/device deployment. The new
+volume.sh manages persistent backing-file attachment, verified unlocking,
+mounting and safe shutdown. setup-volume.sh provisions NEW storage explicitly;
+install-volume.sh installs normal-system boot and application dependencies.
+bootstrap.sh remains the read-name/fetch/decode/cryptsetup retry controller.
+No provider adapter, root encryption or initramfs integration is involved.
 
+Lower-level controller: an existing encrypted data block device
+==============================================================
+Debian boots normally from its unencrypted OS partition. bootstrap.sh then
+coordinates this sequence for an EXISTING LUKS2 data partition:
 
-Bootstrap controller: direct authenticated image pipeline
-========================================================
+  read local image-name file -> authenticated Dropbox fetch -> decode -> cryptsetup
 
-bootstrap.sh directly coordinates fetch.sh -> decode.sh -> cryptsetup.
-It reuses the existing modules and does not implement PNG decoding, OAuth or
-cryptography. fetch.sh accepts a Dropbox FILENAME, not a shared URL.
-There is no external provider executable. Old provider-based unlock commands
-and image-test-provider.sh are no longer needed by this controller.
+This does not encrypt or mount the OS root. A physical encrypted partition and
+a LUKS disk-image file attached to a loop device both expose a block device the
+controller can unlock. A loop-backed image remains useful for disposable testing;
+it is not the same storage layout as a separate physical partition.
+
+The controller does not repartition, format disks/filesystems, mount them, rotate
+keys, or start applications. Mount the unlocked filesystem before storing sensitive
+data. Application/service mounting and normal-boot startup policy are described
+in VIRTUAL_VOLUME_SETUP.txt. The deleted option 1 initramfs hooks/tests are not required.
+Existing modules retain their standalone interfaces. No provider adapter is used.
+
+Image-name file
+---------------
+The first controller argument is NOW A LOCAL TEXT FILE PATH, not an image name:
+
+  cp image-name.txt.example image-name.txt
+  chmod 600 image-name.txt
+  # Edit image-name.txt to contain your Dropbox PNG basename.
+
+Example contents (the file must be outside the encrypted data volume):
+
+  cute_dog_3.png
+
+The file is never sourced/evaluated. read-image-name.sh reads a bounded snapshot
+and returns one validated basename. Allowed format: one line, 1..1024 total bytes,
+optional final LF or CRLF (UTF-8 without BOM). Spaces within a name are supported;
+leading/trailing whitespace, multiple lines (even an extra blank line), NUL/control
+bytes, slashes, backslashes, URLs and non-PNG extensions are rejected. Missing,
+unreadable, empty, oversized, non-regular or symlink files fail the attempt.
+
+The actual image-name.txt is ignored by Git; image-name.txt.example is tracked
+and contains only an example. If you use a different selector filename, arrange
+its ignore/deployment rules yourself. Recommend a root-owned mode-600 selector
+and a root-owned private parent directory for unattended root operation.
+
+On EVERY attempt the controller clears its previous name, rereads this file,
+initializes/checks networking if configured, fetches fresh image bytes, decodes
+and validates the result, then attempts unlock. A read failure never falls back
+to a previously read name or cached image/key and does not call fetch/cryptsetup.
+Changes or deletion are observed at the NEXT read. An already-running attempt
+may finish using its snapshot; deletion does not cancel it or close an open volume.
+
+To update atomically in a deployed Linux directory (avoids partially edited text):
+
+  replacement=$(mktemp ./image-name.update.XXXXXXXXXX)
+  printf '%s\n' 'another_test_image.png' > "$replacement"
+  chmod 600 "$replacement"
+  mv "$replacement" ./image-name.txt
+
+Use sudo/root ownership when updating a root-managed deployed selector. Do not
+store the selector inside the data filesystem whose key it helps retrieve.
 
 Interfaces
 ----------
-  sh ./bootstrap.sh test cute_dog_3.png EXPECTED_SHA256
+Independent selector validation (outputs a basename, not a credential):
+  sh ./read-image-name.sh ./image-name.txt
 
-Test mode fetches a fresh image using authenticated Dropbox access, decodes it,
-validates exactly 64 ASCII hex characters and compares their SHA-256 digest to
-EXPECTED_SHA256. It never calls cryptsetup. Use a known dummy image for this mode.
+Independent authenticated download (unchanged):
+  sh ./fetch.sh 'cute_dog_3.png'
 
-  sudo sh ./bootstrap.sh unlock cute_dog_3.png /dev/disk/by-uuid/LUKS_UUID root_crypt
+Controller dummy-data validation, never calls cryptsetup:
+  sh ./bootstrap.sh test ./image-name.txt EXPECTED_SHA256
 
-NOTE THE NEW ARGUMENT ORDER: unlock FILENAME DEVICE MAPPING.
-Unlock mode verifies the target is an available LUKS2 block device, calls fetch.sh,
-calls decode.sh, validates exactly 64 ASCII hex characters and passes those exact
-bytes to cryptsetup open --type luks2 --key-file. No newline is added and hex text
-is NOT converted into 32 binary bytes. Authentication is performed by fetch.sh
-using the .env beside it. LUKS verifies whether the extracted credential is valid.
+Controller data-volume unlocking (the volume manager calls this automatically):
+  sudo sh ./bootstrap.sh unlock /etc/bootstrap-data/image-name.txt \
+    /dev/disk/by-uuid/LUKS_DATA_UUID protected_data
 
-Both modes use one shared fetch/decode/format-validation function, so no duplicate
-retrieval implementation is introduced. Unlock mode does not require an expected
-credential hash or sha256sum. The key never goes into a shell variable or command
-argument; it is kept briefly in a private temporary file and removed on each
-failed attempt, before sleeping, and after success. Diagnostics contain only
-component/failure categories. Child diagnostics and decoded text are suppressed.
+Internal provisioning interface (called by setup-volume.sh):
+  bootstrap.sh prepare-key NAME_FILE EMPTY_PRIVATE_FILE
 
-Successful unlock requires cryptsetup to return success, status to succeed, and
-the mapper block node to exist. Existing mappings are refused, not assumed to
-be this controller's authorized success. Use one controller per mapping and avoid
-competing crypttab/password/token handlers. The controller never formats a disk,
-rotates a keyslot, mounts a filesystem, or implements encryption itself.
+This mode requires root and an already-created empty root-owned mode-600,
+single-link regular output file. It runs the same selector/fetch/decode retry
+pipeline, writes the exact 64 ASCII bytes to that file and never to stdout,
+and empties the output on failure. The setup caller places it in a private
+tmpfs workspace and deletes it after provisioning. Do not use a persistent
+plaintext output file or treat this as LUKS raw volume-key generation.
 
-Retry, temporary storage and networking
---------------------------------------
+Test mode checks the SHA-256 of the exact extracted 64 ASCII hex characters,
+without a newline. Unlock mode passes those same 64 ASCII bytes to LUKS2 without
+converting them into 32 binary bytes. The LUKS keyslot verifies the credential;
+unlock mode does not require an expected hash. Keys are not put in shell variables,
+command arguments or logs. stdout is empty in both controller modes; diagnostic
+messages identify the component/category on stderr without printing the image name
+or decoded data. Child diagnostics are suppressed. Empty stdout alone is not
+success: always check the exit code.
+
+Before reporting successful unlock, cryptsetup open must succeed, status must
+succeed and the mapper block node must exist. Existing mappings are refused;
+the controller does not treat an unrelated pre-existing mapping as authorized.
+Close the intended test mapping before repeating a complete test. Use one
+controller per mapping and avoid competing automatic crypttab unlock handlers.
+
+Retry configuration and cleanup
+-------------------------------
 Environment variables:
-  BOOTSTRAP_RETRY_DELAY=15       integer seconds, 1..999999
-  BOOTSTRAP_MAX_ATTEMPTS=0       0 means unlimited; otherwise 1..999999
+  BOOTSTRAP_RETRY_DELAY=15       1..999999 seconds between failed attempts
+  BOOTSTRAP_MAX_ATTEMPTS=0       0 = unlimited; otherwise 1..999999 attempts
   BOOTSTRAP_NETWORK_HOOK=        optional absolute executable path
-  TMPDIR=/tmp                   absolute writable directory; use writable
-                                RAM-backed /run or /tmp in initramfs
-  LSB_DECODER=                   optional existing decode.sh executable override
+  TMPDIR=/tmp                   absolute writable directory; prefer writable tmpfs
+  LSB_DECODER=                   optional native-decoder path override
 
-The network hook, when set, is called before each attempt and must configure/check
-the intended network, return 0 when ready, be idempotent and bound its runtime.
-Without it, networking must already be initialized. DNS/network/TLS availability
-is tested by the real fetch request rather than ping or an extra internet call.
-No new networking utility is imposed; the selected network setup has its own
-dependencies. fetch.sh itself has bounded requests and no internal retry loop.
+Missing/bad selector, network/service failure, failed download, corrupted image,
+bad extraction, wrong test hash and wrong LUKS credential are retryable. A failed
+attempt discards its data BEFORE sleeping; the next attempt starts at the selector.
+Repeated identical failures are logged only when the category changes. Debian's
+normal network manager supplies networking; the optional hook is only needed for
+custom setups and must bound its runtime. Actual curl operations detect network,
+DNS and TLS errors; the controller does not ping an unrelated internet host.
 
-Every failed unlock attempt causes a fresh download and decode on the next try.
-There is no cached credential/image fallback. Old files are removed before retries
-and before sleeping. Changing/replacing the remote file is a manual test operation;
-none of these scripts modify Dropbox. An unavailable file/service or wrong key
-causes delayed retries, with a log message only when the failure category changes.
+Missing executables/modules, invalid CLI/configuration, unavailable temporary
+workspace or cleanup failure exit 2. Retry exhaustion exits 1. Success exits 0.
+HUP/INT/TERM exit 129/130/143 and clean up. SIGKILL/power loss cannot be trapped;
+use RAM-backed storage and clean abandoned directories if testing forced kills.
+Signal handling may wait for a bounded child operation. An authorized mapping
+opened before a later local cleanup/verification error is not automatically closed;
+investigate the nonzero result and do not mount it based only on node existence.
 
-Exit 0: mode succeeded; stdout is empty. Exit 1: finite attempts exhausted.
-Exit 2: invalid configuration, missing dependencies, or local cleanup/setup failure.
-HUP/INT/TERM return 129/130/143 with cleanup. SIGKILL/power loss cannot be trapped.
-Signal handling may wait for a running child; fetch requests have bounded timeouts
-and a custom network hook must bound its own time. Cleanup errors stop retries.
-An authorized mapping opened before a later cleanup/verification error is not
-automatically closed; the nonzero result must block boot continuation and be
-investigated. Existing mappings are never closed by this script.
+Security scope
+---------------
+The selector is configuration/indirection, not authentication or encryption.
+Deleting it does not guarantee the name is undiscoverable (examples, history,
+backups, process arguments, or earlier copies can reveal it). Nor can deleting
+or changing it invalidate a downloaded credential, stop an in-flight attempt,
+close a mounted volume, or revoke a LUKS keyslot. There is no monitoring/relocking
+daemon in this change. Never use removal of the selector as a remote wipe scheme.
 
-Dependencies to bundle
-----------------------
-Both modes require:
-  - POSIX /bin/sh (dash or BusyBox ash).
-  - bootstrap.sh, fetch.sh, decode.sh and ARM64 decode_lsb_native together,
-    or an appropriate LSB_DECODER absolute path.
-  - .env beside fetch.sh, regular/readable/non-symlink, mode exactly 600;
-    configured DROPBOX_APP_KEY, DROPBOX_APP_SECRET, DROPBOX_REFRESH_TOKEN.
-    The app needs files.content.read and an authorized user refresh token.
-  - curl with HTTPS and its trusted CA bundle; jq.
-  - mktemp -d, mkdir, rm -rf/-f, sleep, wc -c, stat -c '%a', mv, rmdir,
-    od -An -tx1 -N8, tail -c, tr (BusyBox applets may supply these).
-Test mode additionally requires sha256sum. Unlock additionally requires id -u,
-root privileges, cryptsetup with LUKS2 support and kernel device-mapper/dm-crypt.
-No new runtime dependency is introduced by this refactor.
+The unencrypted OS also contains .env authentication material. Mode 600 controls
+normal Linux access, not offline access to the storage. LUKS covers only the
+encrypted data volume: keep sensitive application logs/cache/temp files and swap
+out of plaintext storage as required by your threat model. Applications must not
+silently write sensitive files into the unmounted plaintext mountpoint.
 
-Bundle each dynamic executable's ARM64 ELF loader, transitive libraries, symlink
-targets and runtime-loaded modules. curl needs its libcurl/TLS/resolver stack;
-jq needs its JSON/regex libraries; cryptsetup needs its linked libcryptsetup,
-crypto/Argon2/device-mapper/etc. Determine exact files from the selected Debian
-ARM64 binaries rather than assuming WSL's x86-64 library list. Include CA and
-TLS configuration, DNS/NSS configuration and modules required by that build.
-A static ARM64 decoder needs no separate runtime libpng/zlib. Its C compiler,
-libpng/zlib/libc development files and static archives are build-time only.
-No Python, Pillow or Bash is required. See BUNDLE_DEPENDENCIES.txt too.
+Testing
+-------
+See VIRTUAL_VOLUME_SETUP.txt for the selected persistent VM/device deployment.
+OPTION2_SETUP.txt retains lower-level manual partition/disposable-image tests.
+These include a normally booted Debian VM, a disposable LUKS image,
+mounting, wrong-key tests and selector removal/change/recovery. The automated
+tests in tests/bootstrap-checks.sh use dummy account data and generated PNGs;
+they do not require your real .env or perform real disk I/O. Full acceptance
+requires the real service and disposable LUKS test, then Debian ARM64/Pi testing.
 
-Tests in a normally booted Debian VM
------------------------------------
-Stage the scripts in a private Linux directory (not a Windows share reporting
-.env as mode 777), configure a dedicated test Dropbox app, and chmod 600 .env.
-Compile decode.c for the VM architecture. Keep the same terminal for variables.
-Use only disposable images/disks in these instructions.
+Dependencies
+------------
+See BUNDLE_DEPENDENCIES.txt. The only new runtime utility for the selector module
+is head -c (provided by coreutils/BusyBox). No Python/Pillow/Bash is required.
+No initramfs, early-DHCP, boot blocking hook, custom cryptography or provider is used.
 
-Test fetch/decode without any disk:
-
-  expected=$(printf '%s' 'YOUR_KNOWN_64_CHARACTER_DUMMY_HEX_TEXT' | sha256sum)
-  expected=${expected%% *}
-  BOOTSTRAP_MAX_ATTEMPTS=3 BOOTSTRAP_RETRY_DELAY=2 \
-    dash ./bootstrap.sh test cute_dog_3.png "$expected"
-
-Repeat with busybox ash. Expected: completion diagnostic, exit 0, empty stdout,
-and no remaining controller/fetch temporary directories. Use a wrong expected
-hash, missing file, corrupted PNG and invalid/empty credentials to check failures.
-Use an isolated PATH for missing-utility tests and an unavailable TMPDIR for
-temporary-creation failure. Confirm no keys appear in captured stdout/stderr.
-For a connection failure without changing host networking:
-
-  HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY= NO_PROXY= \
-    BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=1 \
-    sh ./bootstrap.sh test cute_dog_3.png "$expected"
-
-Direct remote-image -> LUKS2 test: disposable image file only
------------------------------------------------------------
-Requires cryptsetup-bin, util-linux, loop/device-mapper support and root via sudo.
-Start with a Dropbox test PNG containing a known 64-character hex TEST key.
-The initial keyfile below must contain exactly that text, without a newline.
-Never substitute an existing disk or the VM boot disk for this new image file.
-
-  scratch=$(mktemp -d "$HOME/image-luks-test.XXXXXXXXXX")
-  chmod 700 "$scratch"
-  (umask 077; printf '%s' 'YOUR_KNOWN_64_CHARACTER_DUMMY_HEX_TEXT' > "$scratch/key")
-  wc -c < "$scratch/key"
-
-Confirm 64 bytes before continuing, then run one command at a time. Stop on errors:
-
-  truncate -s 128M "$scratch/disk.img"
-  sudo cryptsetup luksFormat --type luks2 --batch-mode \
-    --key-file "$scratch/key" "$scratch/disk.img"
-  loop=$(sudo losetup --find --show "$scratch/disk.img")
-
-Optional independent baseline, followed by close before using the controller:
-
-  sudo cryptsetup open --type luks2 --key-file "$scratch/key" "$loop" image_remote_test
-  sudo cryptsetup status image_remote_test
-  sudo cryptsetup close image_remote_test
-
-Controller end-to-end test (no provider script):
-
-  sudo env BOOTSTRAP_MAX_ATTEMPTS=2 BOOTSTRAP_RETRY_DELAY=2 \
-    sh ./bootstrap.sh unlock cute_dog_3.png "$loop" image_remote_test
-  printf 'Controller exit: %s\n' "$?"
-  sudo cryptsetup status image_remote_test
-
-Expected exit 0 and active mapping. Close it before testing a different image:
-
-  sudo cryptsetup close image_remote_test
-
-Replace the remote test file with a PNG containing a different, valid 64-character
-hex key, keeping its name/location. Do NOT reformat the disk. Repeat the controller
-command: expect exit 1 and inactive mapping. A malformed PNG should fail earlier
-at fetch/decode; non-hex or incorrectly sized extracted data must not reach open.
-
-To test recovery, start with the wrong-key PNG and use MAX_ATTEMPTS=10 and
-RETRY_DELAY=5. While it retries, manually restore the correct PNG. A subsequent
-fresh download should unlock. Test network/service restoration similarly. Check
-that credentials are not printed, attempts have delays, and temporary files are
-removed. After a successful run, close image_remote_test again.
-
-Once the mapping is inactive, detach ONLY the loop created above and clean up:
-
-  sudo losetup -d "$loop"
-  rm -f "$scratch/key" "$scratch/disk.img"
-  rmdir "$scratch"
-
-Public/dummy image experiments should use their own app/data/disposable disk.
-Authenticated downloading is not revocation of bytes already downloaded: deleting
-or replacing a remote image cannot invalidate an existing copy of the credential.
-
-Remaining initramfs work
------------------------
-Build/test all binaries on Debian ARM64. Supply Pi network drivers/firmware,
-IP/routes/DNS, system time for TLS, CA/NSS/TLS configuration, entropy and /dev,
-/proc, /sys, /run plus writable RAM-backed TMPDIR. Account for LUKS2 PBKDF memory,
-up to 64 MiB download, up to 64 MiB decoder pixels, and other process overhead.
-Provision Dropbox authentication material accessible before unlocking root.
-
-The new initramfs/ integration provides build hooks and an early boot entry;
-install/configure them using INITRAMFS_VM_SETUP.txt. A nonzero local-top script exit alone is not a
-guarantee boot stops: the hook must explicitly block/fail safely on a nonzero
-controller result and continue only after verified unlock success. Configure the
-kernel root/mapping consistently and avoid conflicting unlock/fallback handlers.
-Never run test mode as an unlocking boot hook. The controller returns to the
-existing boot sequence; it does not mount root or call switch_root/init.
-Actual Pi ARM64/initramfs boot continuation remains target-system acceptance work.
-
-Verification for this refactor
------------------------------
-Passed under dash and BusyBox ash on x86-64 Ubuntu WSL with the real existing
-fetch/decode scripts and a strict static build of decode.c. Tests generated
-dummy-key PNGs, mocked Dropbox transport and mocked cryptsetup (using temporary
-mock block nodes, with no real block I/O). Verified test mode never opens a disk;
-unlock passes the exact decoded bytes to cryptsetup; wrong keys fail; fetch/bad-PNG
-failures never call open; a fresh wrong-then-correct image recovers on retry;
-existing mappings are refused; temporary files are cleaned; stdout stays empty;
-and failure logs do not contain dummy keys/tokens. No actual account credentials
-were read. Real cryptsetup/LUKS and VM/Pi/initramfs tests remain to be performed.
-
-References
-----------
 https://manpages.debian.org/trixie/cryptsetup-bin/cryptsetup-open.8.en.html
-https://manpages.debian.org/trixie/initramfs-tools-core/initramfs-tools.7.en.html
 
-Encrypted-root VM integration is now provided in initramfs/. See
-INITRAMFS_VM_SETUP.txt for the new hooks, installation/configuration steps,
-credential-exposure boundary and required cold-boot acceptance tests. The existing
-controller interfaces remain unchanged; no provider adapter has been added.
+Verification for the selector change
+------------------------------------
+Passed tests/bootstrap-checks.sh under dash and BusyBox ash on x86-64 Ubuntu WSL.
+Used a strict static build of the existing decode.c, generated dummy-key PNGs,
+actual fetch.sh/decode.sh, mocked Dropbox/cryptsetup and temporary mock block nodes
+with no real device I/O. Verified LF/CRLF/no-final-newline, literal shell-looking
+names (no eval), invalid/oversized/NUL/BOM/missing/symlink/FIFO/read-error rejection,
+selector-first retries, deletion after a failed fetch without stale-name reuse,
+restoration and name-change recovery, test-mode isolation, secret-safe output and
+cleanup. Live Dropbox, actual partition/mount and Debian ARM64/Pi acceptance are
+separate target tests. The test never loads the project's real .env or selector.

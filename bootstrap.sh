@@ -1,5 +1,5 @@
 #!/bin/sh
-# Direct controller: authenticated fetch -> decode -> test validation or LUKS2.
+# Data-volume controller: local image-name file -> authenticated fetch -> decode -> LUKS2.
 set +x
 set +v
 set -u
@@ -8,6 +8,7 @@ export LC_ALL
 umask 077
 session_dir=
 last_failure=
+key_output=
 
 log() { printf 'bootstrap: %s\n' "$1" >&2; }
 fatal() { log "$1"; exit 2; }
@@ -22,6 +23,9 @@ finish() {
             log 'Temporary cleanup failed.'
             finish_status=2
         fi
+    fi
+    if [ "$finish_status" -ne 0 ] && [ -n "$key_output" ]; then
+        : > "$key_output" || finish_status=2
     fi
     exit "$finish_status"
 }
@@ -61,6 +65,16 @@ fetch_and_decode() {
     return 0
 }
 
+read_image_name() {
+    filename=
+    if ! filename=$(TMPDIR="$attempt_dir" sh "$module_dir/read-image-name.sh" "$image_name_file" 2>/dev/null); then
+        filename=
+        failure='image-name: selector unavailable, unreadable or invalid'
+        return 1
+    fi
+    return 0
+}
+
 image_attempt() {
     fetch_and_decode || return 1
     digest=$(sha256sum "$attempt_dir/data") || { failure='validation: cannot hash output'; return 1; }
@@ -68,6 +82,12 @@ image_attempt() {
         failure='validation: dummy data hash mismatch'; return 1
     fi
     return 0
+}
+
+prepare_key_attempt() {
+    fetch_and_decode || return 1
+    # Provisioning only: copy to a caller-created empty private file, never stdout.
+    cat "$attempt_dir/data" > "$key_output" || fatal 'Cannot write provisioning credential file.'
 }
 
 unlock_attempt() {
@@ -96,7 +116,7 @@ main() {
     case "$0" in */*) module_dir=${0%/*}; module_dir=${module_dir:-/} ;; *) module_dir=. ;; esac
     module_dir=$(CDPATH= cd -P "$module_dir" && pwd) || fatal 'Cannot locate modules.'
     if [ "$#" -lt 1 ]; then
-        log 'Usage: sh bootstrap.sh test FILENAME EXPECTED_SHA256 | unlock FILENAME DEVICE MAPPING'
+        log 'Usage: bootstrap.sh test NAME_FILE HASH | unlock NAME_FILE DEVICE MAPPING | prepare-key NAME_FILE EMPTY_PRIVATE_FILE'
         exit 2
     fi
     mode=$1; shift
@@ -114,8 +134,8 @@ main() {
     fi
     case "$mode" in
         test)
-            [ "$#" -eq 2 ] || fatal 'Test mode requires FILENAME and EXPECTED_SHA256.'
-            filename=$1
+            [ "$#" -eq 2 ] || fatal 'Test mode requires IMAGE_NAME_FILE and EXPECTED_SHA256.'
+            image_name_file=$1
             [ "${#2}" -eq 64 ] || fatal 'Expected a 64-character SHA-256 digest.'
             case "$2" in *[!0-9a-fA-F]*) fatal 'Invalid SHA-256 digest.' ;; esac
             require tr
@@ -123,8 +143,8 @@ main() {
             expected_hash=$(printf '%s' "$2" | tr A-F a-f) || fatal 'Cannot normalize expected digest.'
             ;;
         unlock)
-            [ "$#" -eq 3 ] || fatal 'Unlock mode requires FILENAME DEVICE MAPPING.'
-            filename=$1; device=$2; mapping=$3
+            [ "$#" -eq 3 ] || fatal 'Unlock mode requires IMAGE_NAME_FILE DEVICE MAPPING.'
+            image_name_file=$1; device=$2; mapping=$3
             case "$device" in /dev/*) ;; *) fatal 'Device must be an absolute /dev path.' ;; esac
             case "$mapping" in ''|-*|*[!A-Za-z0-9_+-]*) fatal 'Invalid mapping name.' ;; esac
             [ "${#mapping}" -le 127 ] || fatal 'Mapping name is too long.'
@@ -132,12 +152,22 @@ main() {
             require id
             [ "$(id -u)" = 0 ] || fatal 'Unlock mode requires root.'
             ;;
-        *) fatal 'Unknown mode; use test or unlock.' ;;
+        prepare-key)
+            [ "$#" -eq 2 ] || fatal 'prepare-key requires NAME_FILE and an empty private output file.'
+            image_name_file=$1
+            require id; require stat; require cat
+            [ "$(id -u)" = 0 ] || fatal 'Provisioning requires root.'
+            [ -f "$2" ] && [ ! -L "$2" ] && [ ! -s "$2" ] &&
+                [ "$(stat -c '%u:%a:%h' "$2")" = 0:600:1 ] || fatal 'Output must be an empty, single-link root-owned mode-600 regular file.'
+            key_output=$2
+            ;;
+        *) fatal 'Unknown mode; use test, unlock or prepare-key.' ;;
     esac
-    case "$filename" in ''|*/*|*\\*|*[[:cntrl:]]*) fatal 'Invalid image filename.' ;; esac
-    case "$filename" in *.[pP][nN][gG]) ;; *) fatal 'Expected a .png filename.' ;; esac
-    for utility in curl jq stat mv rmdir od tail tr; do require "$utility"; done
-    [ -r "$module_dir/fetch.sh" ] && [ -r "$module_dir/decode.sh" ] || fatal 'Image modules unavailable.'
+    # Absence/invalid CONTENTS of the selector are retryable, not startup errors.
+    case "$image_name_file" in ''|*[[:cntrl:]]*) fatal 'Invalid selector file path.' ;; esac
+    for utility in curl jq stat mv rmdir od tail tr head; do require "$utility"; done
+    [ -r "$module_dir/read-image-name.sh" ] && [ -r "$module_dir/fetch.sh" ] &&
+        [ -r "$module_dir/decode.sh" ] || fatal 'Image modules unavailable.'
     decoder=${LSB_DECODER:-$module_dir/decode_lsb_native}
     [ -f "$decoder" ] && [ -x "$decoder" ] || fatal 'Native decoder unavailable.'
     [ -f "$module_dir/.env" ] && [ -r "$module_dir/.env" ] && [ ! -L "$module_dir/.env" ] || fatal 'fetch .env unavailable.'
@@ -153,10 +183,12 @@ main() {
         rm -rf "$attempt_dir" || fatal 'Cannot clean previous attempt.'
         mkdir "$attempt_dir" || fatal 'Cannot create attempt directory.'
         failure=
-        if [ -n "$network_hook" ] && ! "$network_hook" >/dev/null 2>&1; then
+        if ! read_image_name; then
+            : # read_image_name sets the failure category; no network/crypto call.
+        elif [ -n "$network_hook" ] && ! "$network_hook" >/dev/null 2>&1; then
             failure='network: initialization unavailable'
         else
-            case "$mode" in test) image_attempt ;; unlock) unlock_attempt ;; esac
+            case "$mode" in test) image_attempt ;; unlock) unlock_attempt ;; prepare-key) prepare_key_attempt ;; esac
             attempt_status=$?
             if [ "$attempt_status" -eq 0 ]; then
                 # Cleanup must succeed before reporting success to the caller.
